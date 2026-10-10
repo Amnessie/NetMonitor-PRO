@@ -1,0 +1,33 @@
+# ── Secrets (NEVER commit these) ─────────────────────────────
+secrets.h
+config.h
+
+# ── Arduino build output ──────────────────────────────────────
+build/
+*.bin
+*.elf
+*.hex
+*.map
+
+# ── Arduino IDE ───────────────────────────────────────────────
+.vs/
+*.bak
+*.orig
+
+# ── Windows ───────────────────────────────────────────────────
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# ── macOS ─────────────────────────────────────────────────────
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# ── VS Code ───────────────────────────────────────────────────
+.vscode/
+*.code-workspace
+
+# ── Personal notes ────────────────────────────────────────────
+notes.txt
+TODO.txt
