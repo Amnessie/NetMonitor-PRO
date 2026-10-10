@@ -80,11 +80,13 @@
 
 Wiring the OLED:
 ```
-OLED SDA → D2 (GPIO4)
-OLED SCL → D1 (GPIO5)
+OLED SDA → D6 (GPIO12)
+OLED SCL → D5 (GPIO14)
 OLED VCC → 3.3V
 OLED GND → GND
 ```
+Wired differently? Change `OLED_SDA` / `OLED_SCL` near the top of the sketch (they take GPIO numbers, not D-labels).
+
 Remove the OLED section from the code if you don't have one (`#define ENABLE_OLED 0`).
 
 ---
