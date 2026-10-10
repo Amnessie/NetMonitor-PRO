@@ -87,7 +87,7 @@ OLED GND → GND
 ```
 Wired differently? Change `OLED_SDA` / `OLED_SCL` near the top of the sketch (they take GPIO numbers, not D-labels).
 
-Remove the OLED section from the code if you don't have one (`#define ENABLE_OLED 0`).
+No OLED? Set `#define ENABLE_OLED 0` at the top of the sketch. All display code is then left out and the two Adafruit libraries are not needed.
 
 ---
 

@@ -17,7 +17,7 @@
  *      set  USE_ARP  to 0 below (you lose MAC discovery but it builds).
  *
  *  BOARD: NodeMCU 1.0 (ESP-12E)  |  Flash: 4MB (FS:2MB OTA:~1019KB)
- *  LIBS : Adafruit GFX, Adafruit SSD1306
+ *  LIBS : Adafruit GFX, Adafruit SSD1306 (only with ENABLE_OLED 1)
  *  OLED : SDA GPIO12 (D6), SCL GPIO14 (D5)
  * ================================================================
  */
@@ -27,6 +27,7 @@
 #define ENABLE_TELEGRAM 1 // <-- set to 0 if the build runs out of IRAM/flash (removes TLS)
 #define ENABLE_ONLINE_OUI 0 // <-- online vendor lookup disabled to keep RAM free for Telegram/MQTT (built-in 14219-prefix vendor table still works)
 #define ENABLE_MQTT 1       // <-- set to 0 if you don't install the "PubSubClient" library
+#define ENABLE_OLED 1       // <-- set to 0 if you have no SSD1306 display (removes all OLED code and the Adafruit libraries)
 
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
@@ -40,9 +41,11 @@
 #if ENABLE_MQTT
 #include <PubSubClient.h>   // Library Manager: "PubSubClient" by Nick O'Leary
 #endif
+#if ENABLE_OLED
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#endif
 #include <time.h>
 extern "C" {
   #include "user_interface.h"
@@ -74,7 +77,9 @@ const char* OTA_PASSWORD = "";
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
 
+#if ENABLE_OLED
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+#endif
 
 // Forward declarations (these are defined after setup(); declare them so setup() can call them)
 void bootSplash();
@@ -1669,11 +1674,13 @@ String macVendor(const String& mac) {
 //  HELPERS
 // ================================================================
 void oledMsg(const String& a, const String& b = "", const String& c = "") {
+#if ENABLE_OLED
     display.clearDisplay(); display.setTextSize(1);
     display.setCursor(0, 0); display.println(a);
     if (b.length()) { display.setCursor(0, 20); display.println(b); }
     if (c.length()) { display.setCursor(0, 40); display.println(c); }
     display.display();
+#endif
 }
 String jsonEscape(const String& in) {
     String o;
@@ -3079,10 +3086,12 @@ void handleReboot() { server.send(200, "application/json", "{\"ok\":true}"); del
 void setup() {
     Serial.begin(115200); delay(200);
     pinMode(LED_PIN, OUTPUT); digitalWrite(LED_PIN, HIGH);
+#if ENABLE_OLED
     Wire.begin(OLED_SDA, OLED_SCL);
     display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
     display.clearDisplay(); display.setTextSize(1); display.setTextColor(SSD1306_WHITE);
     bootSplash();
+#endif
 
     if (!LittleFS.begin()) { LittleFS.format(); LittleFS.begin(); }
     for (int i = 0; i < MAX_SVC; i++) services[i].used = false;
@@ -3187,6 +3196,7 @@ int onlineCount() {
     for (int i = 0; i < MAX_DEV; i++) if (devices[i].used && devState(devices[i]) == 2) c++;
     return c;
 }
+#if ENABLE_OLED
 void drawBars(int x, int y, int rssi) {
     int lit = 0;
     if (rssi >= -55) lit = 5; else if (rssi >= -65) lit = 4; else if (rssi >= -72) lit = 3; else if (rssi >= -80) lit = 2; else if (rssi > -100) lit = 1;
@@ -3270,6 +3280,7 @@ void renderOledView() {
     }
     display.display();
 }
+#endif
 
 // ================================================================
 //  MQTT / Home Assistant
@@ -3353,6 +3364,7 @@ void loop() {
 
     if (alarmActive && millis() > alarmUntil) alarmActive = false;
 
+#if ENABLE_OLED
     bool browserActive = (millis() - lastViewMs < 12000);
     // Faster refresh (1.2s) while a browser is actively driving the view; relaxed (4s) as a screensaver
     if (millis() - lastOled >= (unsigned long)(browserActive ? 1200 : 4000)) {
@@ -3367,4 +3379,5 @@ void loop() {
                 else oledMsg("Internet " + String(netUp ? "UP" : "DOWN"), honeypotEnabled ? ("HP :" + String(honeypotPort)) : "HP off", "Hits " + String(honeypotHits)); }
         }
     }
+#endif
 }
