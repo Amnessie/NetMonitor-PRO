@@ -80,12 +80,14 @@
 
 Wiring the OLED:
 ```
-OLED SDA → D2 (GPIO4)
-OLED SCL → D1 (GPIO5)
+OLED SDA → D6 (GPIO12)
+OLED SCL → D5 (GPIO14)
 OLED VCC → 3.3V
 OLED GND → GND
 ```
-Remove the OLED section from the code if you don't have one (`#define ENABLE_OLED 0`).
+Wired differently? Change `OLED_SDA` / `OLED_SCL` near the top of the sketch (they take GPIO numbers, not D-labels).
+
+No OLED? Set `#define ENABLE_OLED 0` at the top of the sketch. All display code is then left out and the two Adafruit libraries are not needed.
 
 ---
 
