@@ -81,12 +81,119 @@ static void testMacOui() {
     CHECK_EQ(nlMacOui("84:F3"), -1);
 }
 
+static void testNetHistory() {
+    static NlNetBucket r[NL_NET_BUCKETS];
+    uint32_t lastP = 0;
+    const uint32_t t0 = 1700000100UL;              // start of a 5-minute period (t0 % 300 == 0)
+    CHECK_EQ(t0 % NL_NET_PERIOD, 0);
+    int up, avg;
+    // the first record clears whatever was in the ring
+    for (int i = 0; i < NL_NET_BUCKETS; i++) r[i] = NlNetBucket{999, 9, 9};
+    nlNetRecord(r, lastP, t0, true, 20);
+    CHECK_EQ(lastP, t0 / NL_NET_PERIOD);
+    nlNetStats(r, &up, &avg);
+    CHECK_EQ(up, 1000); CHECK_EQ(avg, 20);
+    // same bucket: running average of the successes, failures only count towards n
+    nlNetRecord(r, lastP, t0 + 30, true, 40);
+    nlNetRecord(r, lastP, t0 + 60, false, 0);
+    nlNetRecord(r, lastP, t0 + 90, true, 30);
+    NlNetBucket b = r[(t0 / NL_NET_PERIOD) % NL_NET_BUCKETS];
+    CHECK_EQ(b.n, 4); CHECK_EQ(b.ok, 3); CHECK_EQ(b.ms, 30);
+    nlNetStats(r, &up, &avg);
+    CHECK_EQ(up, 750); CHECK_EQ(avg, 30);
+    // next period starts a fresh bucket
+    nlNetRecord(r, lastP, t0 + 300, false, 0);
+    nlNetStats(r, &up, &avg);
+    CHECK_EQ(up, 600);                              // 3 ok of 5
+    // a gap of 2 hours clears the skipped buckets but keeps older ones
+    nlNetRecord(r, lastP, t0 + 300 + 7200, true, 10);
+    nlNetStats(r, &up, &avg);
+    CHECK_EQ(up, 666);                              // 4 ok of 6
+    CHECK_EQ(avg, 25);                              // (20+40+30+10) / 4
+    // advancing without recording (reading the stats later) drops data older than 24 h
+    nlNetAdvance(r, lastP, (t0 + 300 + 7200) / NL_NET_PERIOD + NL_NET_BUCKETS - 1);
+    nlNetStats(r, &up, &avg);
+    CHECK_EQ(up, 1000); CHECK_EQ(avg, 10);          // only the newest bucket is still inside the window
+    nlNetAdvance(r, lastP, lastP + 1);
+    nlNetStats(r, &up, &avg);
+    CHECK_EQ(up, -1); CHECK_EQ(avg, -1);            // everything aged out
+    // a day-long gap or the clock going backwards wipes the ring
+    nlNetRecord(r, lastP, t0, true, 5);
+    nlNetStats(r, &up, &avg);
+    CHECK_EQ(up, 1000); CHECK_EQ(avg, 5);
+    // all failures: 0 % up, no latency
+    lastP = 0; nlNetRecord(r, lastP, t0, false, 0); nlNetRecord(r, lastP, t0 + 30, false, 0);
+    nlNetStats(r, &up, &avg);
+    CHECK_EQ(up, 0); CHECK_EQ(avg, -1);
+}
+
+static int js(const char* json, const char* pat, bool last, char* out, int n) { return nlJsonStr(json, pat, last, out, n); }
+static bool streq(const char* a, const char* b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+
+static void testTelegramParsing() {
+    const char* upd =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
+        "{\"ok\":true,\"result\":[{\"update_id\":81234567,\"message\":{\"message_id\":55,"
+        "\"from\":{\"id\":987654321,\"is_bot\":false,\"first_name\":\"R\"},"
+        "\"chat\":{\"id\":-1001234567890,\"title\":\"Home\",\"type\":\"supergroup\"},\"date\":1700000000,"
+        "\"reply_to_message\":{\"message_id\":54,\"chat\":{\"id\":1},\"date\":1699999000,\"text\":\"[NetMonitor] New device\"},"
+        "\"text\":\"/approve Kitchen \\\"TV\\\" \\u00e9\\u20ac\\ud83d\\ude00!\"}}]}";
+    long long v = 0;
+    CHECK_EQ(nlJsonNum(upd, "\"update_id\":", &v), 1); CHECK_EQ(v == 81234567LL, 1);
+    CHECK_EQ(nlJsonNum(upd, "\"chat\":{\"id\":", &v), 1); CHECK_EQ(v == -1001234567890LL, 1);   // first chat = the message's own
+    CHECK_EQ(nlJsonNum(upd, "\"date\":", &v), 1); CHECK_EQ(v == 1700000000LL, 1);
+    CHECK_EQ(nlJsonNum(upd, "\"nope\":", &v), 0);
+    char out[64];
+    // last "text" = the user's message, not the quoted bot message it replies to
+    CHECK_EQ(js(upd, "\"text\":\"", true, out, sizeof(out)) > 0, 1);
+    CHECK_EQ(streq(out, "/approve Kitchen \"TV\" \xC3\xA9\xE2\x82\xAC?!"), 1);
+    CHECK_EQ(js(upd, "\"text\":\"", false, out, sizeof(out)) > 0, 1);
+    CHECK_EQ(streq(out, "[NetMonitor] New device"), 1);
+    // truncation keeps a valid, terminated string
+    char small[8];
+    CHECK_EQ(js("{\"text\":\"abcdefghij\"}", "\"text\":\"", false, small, sizeof(small)), 7);
+    CHECK_EQ(streq(small, "abcdefg"), 1);
+    // cut-off reply (no closing quote) is rejected
+    CHECK_EQ(js("{\"text\":\"abc", "\"text\":\"", false, out, sizeof(out)), -1);
+    CHECK_EQ(js("{\"text\":\"bad \\u12\"}", "\"text\":\"", false, out, sizeof(out)), -1);
+    CHECK_EQ(js("{\"x\":1}", "\"text\":\"", false, out, sizeof(out)), -1);
+    // empty result list: no update_id
+    CHECK_EQ(nlJsonNum("{\"ok\":true,\"result\":[]}", "\"update_id\":", &v), 0);
+    // chat id strings from the settings page
+    CHECK_EQ(nlParseI64("87654321", &v), 1); CHECK_EQ(v == 87654321LL, 1);
+    CHECK_EQ(nlParseI64("-1001234567890", &v), 1); CHECK_EQ(v == -1001234567890LL, 1);
+    CHECK_EQ(nlParseI64("abc", &v), 0);
+    CHECK_EQ(nlParseI64("", &v), 0);
+}
+
+static void testParseMinutes() {
+    CHECK_EQ(nlParseMinutes(""), 60);
+    CHECK_EQ(nlParseMinutes("   "), 60);
+    CHECK_EQ(nlParseMinutes("90"), 90);
+    CHECK_EQ(nlParseMinutes("30m"), 30);
+    CHECK_EQ(nlParseMinutes("30min"), 30);
+    CHECK_EQ(nlParseMinutes("2h"), 120);
+    CHECK_EQ(nlParseMinutes("2H"), 120);
+    CHECK_EQ(nlParseMinutes("3hours"), 180);
+    CHECK_EQ(nlParseMinutes("1d"), 1440);
+    CHECK_EQ(nlParseMinutes("48h"), 1440);                 // capped at 24 h
+    CHECK_EQ(nlParseMinutes(" 15 "), 15);
+    CHECK_EQ(nlParseMinutes("0"), -1);
+    CHECK_EQ(nlParseMinutes("abc"), -1);
+    CHECK_EQ(nlParseMinutes("5x"), -1);
+    CHECK_EQ(nlParseMinutes("5 h extra"), -1);
+    CHECK_EQ(nlParseMinutes("99999999999"), -1);
+}
+
 int main() {
     testDevState();
     testBehavPacking();
     testBehavStep();
     testLearnDays();
     testMacOui();
+    testNetHistory();
+    testTelegramParsing();
+    testParseMinutes();
     std::printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }
