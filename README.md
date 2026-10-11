@@ -258,6 +258,21 @@ The sketch is ESP8266-specific. An ESP32 port would unlock Wi-Fi monitor mode (a
 
 ---
 
+## 🧪 Development
+
+Every pull request is checked by GitHub Actions (`.github/workflows/ci.yml`):
+
+- **Compile matrix**: the sketch is built for the NodeMCU with the default settings and with each feature flag switched (`ENABLE_OLED=0`, Telegram + MQTT off, `USE_ARP=0`, `RESOLVE_NAMES=0`, `ENABLE_ONLINE_OUI=1`).
+- **Unit tests**: `tests/run_tests.sh` builds the sketch's pure-logic block (device online/idle/offline state, behavior scoring, MAC vendor parsing) with `g++` and tests it on a normal PC. Run it locally the same way.
+
+Feature flags can be overridden at build time without editing the sketch:
+
+```
+arduino-cli compile --fqbn esp8266:esp8266:nodemcuv2 --build-property "compiler.cpp.extra_flags=-DENABLE_OLED=0" NetMonitor_PRO_v18
+```
+
+---
+
 ## 📄 License
 
 MIT — see [LICENSE](LICENSE).  

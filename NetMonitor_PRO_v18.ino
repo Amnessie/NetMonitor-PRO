@@ -22,12 +22,26 @@
  * ================================================================
  */
 
+// Feature flags. Edit the values here, or override any of them at build time
+// (e.g. arduino-cli --build-property "compiler.cpp.extra_flags=-DENABLE_OLED=0").
+#ifndef USE_ARP
 #define USE_ARP 1        // <-- set to 0 if ARP/lwIP code won't compile on your core
+#endif
+#ifndef RESOLVE_NAMES
 #define RESOLVE_NAMES 1  // <-- set to 0 if reverse-DNS name lookups cause any instability
+#endif
+#ifndef ENABLE_TELEGRAM
 #define ENABLE_TELEGRAM 1 // <-- set to 0 if the build runs out of IRAM/flash (removes TLS)
+#endif
+#ifndef ENABLE_ONLINE_OUI
 #define ENABLE_ONLINE_OUI 0 // <-- online vendor lookup disabled to keep RAM free for Telegram/MQTT (built-in 14219-prefix vendor table still works)
+#endif
+#ifndef ENABLE_MQTT
 #define ENABLE_MQTT 1       // <-- set to 0 if you don't install the "PubSubClient" library
+#endif
+#ifndef ENABLE_OLED
 #define ENABLE_OLED 1       // <-- set to 0 if you have no SSD1306 display (removes all OLED code and the Adafruit libraries)
+#endif
 
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
@@ -193,6 +207,47 @@ unsigned long lastOled = 0; int oledPage = 0;
 String currentView = "dash";       // last web tab the browser reported
 unsigned long lastViewMs = 0;      // when the browser last polled
 int lastWifiNets = 0, lastBestCh = 0, lastImpostors = -1;   // cached for the OLED
+
+// ================================================================
+//  PURE LOGIC  - plain C++ only (no String, no Arduino calls).
+//  tests/run_tests.sh copies everything between the @hosttest markers
+//  and unit-tests it on a PC, so keep this block self-contained.
+// ================================================================
+// @hosttest-begin
+#include <stdint.h>
+// Device display state from epoch timestamps: 2 = online (seen in the last sweep, one missed
+// sweep allowed), 1 = idle (missed recent sweeps but inside the "away after" window, e.g. a
+// sleeping phone), 0 = offline/away. state > 0 drives presence alerts and behavior learning.
+static int nlDevState(unsigned long last, unsigned long lastScan, int awayMin, int autoScanMin) {
+    if (last < 100000) return 0;                    // never seen with a valid clock
+    if (lastScan <= last) return 2;
+    unsigned long gone = lastScan - last;
+    if (gone >= (unsigned long)awayMin * 60UL) return 0;
+    if (autoScanMin <= 0) return 2;
+    return gone <= (unsigned long)autoScanMin * 120UL + 30UL ? 2 : 1;
+}
+// Behavior pattern: 168 hourly slots per device, 2-bit score 0..3 packed four to a byte
+static int  nlBehavGet(const uint8_t* row, int s) { return (row[s >> 2] >> ((s & 3) * 2)) & 3; }
+static void nlBehavSet(uint8_t* row, int s, int v) { int sh = (s & 3) * 2; row[s >> 2] = (row[s >> 2] & ~(3 << sh)) | ((v & 3) << sh); }
+// Hourly update: seen this hour -> +2 (max 3), not seen -> -1 (min 0)
+static int  nlBehavStep(int v, bool seen) { if (seen) return v + 2 > 3 ? 3 : v + 2; return v > 0 ? v - 1 : 0; }
+static int  nlLearnDaysLeft(unsigned long learnFrom, unsigned long now, int days) {
+    if (learnFrom < 100000 || now < 100000) return days;
+    unsigned long el = now - learnFrom;
+    return el >= (unsigned long)days * 86400UL ? 0 : days - (int)(el / 86400UL);
+}
+// OUI (first 3 bytes) of "AA:BB:CC:..." in any case/separator. -1 = malformed,
+// -2 = locally administered (randomized, e.g. phone private Wi-Fi address).
+static long nlMacOui(const char* mac) {
+    uint32_t oui = 0; int got = 0;
+    for (int i = 0; i < 8 && mac[i] && got < 6; i++) { char ch = mac[i]; int v = -1;
+        if (ch >= '0' && ch <= '9') v = ch - '0'; else if (ch >= 'a' && ch <= 'f') v = ch - 'a' + 10; else if (ch >= 'A' && ch <= 'F') v = ch - 'A' + 10;
+        if (v >= 0) { oui = (oui << 4) | v; got++; } }
+    if (got < 6) return -1;
+    if ((oui >> 16) & 0x02) return -2;
+    return (long)oui;
+}
+// @hosttest-end
 
 // ================================================================
 //  OUI VENDOR TABLE  - 14219 MAC prefixes, 167 brands (generated from the IEEE list via nmap)
@@ -1652,15 +1707,10 @@ const uint32_t OUI_TAB[] PROGMEM = {
 };
 const int NUM_OUI = sizeof(OUI_TAB) / sizeof(OUI_TAB[0]);
 String macVendor(const String& mac) {
-    if (mac.length() < 8) return "?";
-    char c1 = mac.charAt(1);
-    int second = (c1 >= 'a') ? (c1 - 'a' + 10) : (c1 >= 'A') ? (c1 - 'A' + 10) : (c1 - '0');
-    if (second & 0x02) return "Private (randomized)";   // locally-administered bit
-    uint32_t oui = 0; int got = 0;
-    for (unsigned int i = 0; i < 8 && got < 6; i++) { char ch = mac[i]; int v = -1;
-        if (ch >= '0' && ch <= '9') v = ch - '0'; else if (ch >= 'a' && ch <= 'f') v = ch - 'a' + 10; else if (ch >= 'A' && ch <= 'F') v = ch - 'A' + 10;
-        if (v >= 0) { oui = (oui << 4) | v; got++; } }
-    if (got < 6) return "?";
+    long o = nlMacOui(mac.c_str());
+    if (o == -1) return "?";
+    if (o == -2) return "Private (randomized)";   // locally-administered bit
+    uint32_t oui = (uint32_t)o;
     int lo = 0, hi = NUM_OUI - 1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2; uint32_t e = pgm_read_dword(&OUI_TAB[mid]); uint32_t k = e >> 8;
@@ -1871,21 +1921,8 @@ void loadDevices() {
 }
 // Online = seen by the most recent scan, or within the "away after" window before it.
 // Same rule for the table, dashboard, OLED and MQTT so they always agree.
-bool devOnline(const Dev& d) {
-    if (d.last < 100000) return false;
-    if (lastDeviceScanEpoch <= d.last) return true;
-    return (lastDeviceScanEpoch - d.last) < (unsigned long)awayMin * 60UL;
-}
-// Display state: 2 = online (seen in the last sweep, one missed sweep allowed),
-// 1 = idle (missed recent sweeps but within the "away after" time, e.g. a sleeping phone),
-// 0 = offline/away. devOnline() above (= state > 0) still drives presence alerts and
-// behavior learning, so a phone that dozes off for a few minutes doesn't trigger LEFT/ARRIVED.
-int devState(const Dev& d) {
-    if (!devOnline(d)) return 0;
-    if (autoScanMin <= 0 || lastDeviceScanEpoch <= d.last) return 2;
-    unsigned long grace = (unsigned long)autoScanMin * 120UL + 30UL;
-    return (lastDeviceScanEpoch - d.last) <= grace ? 2 : 1;
-}
+int devState(const Dev& d) { return nlDevState(d.last, lastDeviceScanEpoch, awayMin, autoScanMin); }
+bool devOnline(const Dev& d) { return devState(d) > 0; }
 String devLabel(const Dev& d) { return d.name.length() ? d.name : (d.host.length() ? d.host : d.ip); }
 void upsertDevice(const String& mac, const String& ip) {
     unsigned long now = time(nullptr);
@@ -1916,7 +1953,7 @@ void startHoneypot(int port) { honeypot.stop(); honeypot = WiFiServer(port); hon
 void stopHoneypot() { honeypot.stop(); honeypotEnabled = false; }
 void honeypotLoop() {
     if (!honeypotEnabled) return;
-    WiFiClient c = honeypot.available();
+    WiFiClient c = honeypot.accept();
     if (c) { honeypotHits++; String ipS = c.remoteIP().toString(); logEvent("HONEYPOT", String(F("Probe from ")) + ipS + " :" + String(honeypotPort)); tgSend(String(F("Honeypot probe from ")) + ipS);
         c.println(F("Authorized access only. Login:")); delay(5); c.stop(); }
 }
@@ -2684,15 +2721,10 @@ void handleDevProbe() {
 // ================================================================
 //  BEHAVIOR LEARNING  +  PORT-CHANGE ALERTS
 // ================================================================
-int  bGet(int d, int s) { return (behav[d][s >> 2] >> ((s & 3) * 2)) & 3; }
-void bSet(int d, int s, int v) { int sh = (s & 3) * 2; behav[d][s >> 2] = (behav[d][s >> 2] & ~(3 << sh)) | ((v & 3) << sh); }
+int  bGet(int d, int s) { return nlBehavGet(behav[d], s); }
+void bSet(int d, int s, int v) { nlBehavSet(behav[d], s, v); }
 int  slotOf(time_t t) { struct tm* tm = localtime(&t); return tm->tm_wday * 24 + tm->tm_hour; }
-int  learnDaysLeft(int i) {
-    unsigned long now = time(nullptr);
-    if (learnFrom[i] < 100000 || now < 100000) return LEARN_DAYS;
-    unsigned long el = now - learnFrom[i];
-    return el >= LEARN_DAYS * 86400UL ? 0 : LEARN_DAYS - (int)(el / 86400UL);
-}
+int  learnDaysLeft(int i) { return nlLearnDaysLeft(learnFrom[i], time(nullptr), LEARN_DAYS); }
 int  alwaysOnSlots(int i) { int c = 0; for (int s = 0; s < 168; s++) if (bGet(i, s) >= 2) c++; return c; }
 void resetBehav(int i) {
     memset(behav[i], 0, 42); unsigned long now = time(nullptr); learnFrom[i] = now > 100000 ? now : 0;
@@ -2922,9 +2954,7 @@ void intelTick() {
     if (curSlot < 0) { curSlot = s; return; }
     if (s == curSlot) return;
     if (scannedThisHour) for (int i = 0; i < MAX_DEV; i++) if (devices[i].used) {
-        int v = bGet(i, curSlot);
-        if (seenHour[i]) v = (v + 2 > 3) ? 3 : v + 2; else if (v > 0) v--;
-        bSet(i, curSlot, v);
+        bSet(i, curSlot, nlBehavStep(bGet(i, curSlot), seenHour[i]));
     }
     for (int i = 0; i < MAX_DEV; i++) { seenHour[i] = false; if (devices[i].used && learnFrom[i] < 100000) learnFrom[i] = now; }
     scannedThisHour = false; curSlot = s;
