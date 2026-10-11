@@ -19,6 +19,18 @@
 - Reverse-DNS + router DHCP lease lookup for real device names (works with OpenWrt/GL.iNet on port 8080)
 - Three-state display: 🟢 online / 🟠 idle (sleeping phone) / 🔴 offline
 
+### ✅ Known vs. Unknown Devices
+- Every device you haven't approved is flagged **UNKNOWN**: a dashboard card counts them, the daily summary lists them, and new-device alerts include a one-tap `/approve <ip>`
+- Approve from the row menu, several at once with the bulk bar, or from Telegram (`/approve all`)
+- The first scan after install (or after Forget All) is your baseline and is approved automatically
+
+### 🌐 Internet Uptime & Latency
+- Checks the internet every 30 s and keeps **24 hours of history** (5-minute buckets) of latency and failed checks, kept across reboots
+- Dashboard chart: bar height = latency, red = failed checks; hover for details
+- Outage log with start time and duration. While the internet is down nothing is sent; one Telegram message on recovery says how long it was down
+- Two failed checks in a row count as an outage, so a single lost packet doesn't alert
+- Uptime % and average latency in the daily summary and in Home Assistant (MQTT)
+
 ### 👥 Presence Detection
 - **WATCH** any device to get Telegram alerts when it leaves or arrives
 - *Home / Away* panel on the dashboard and OLED
@@ -41,7 +53,7 @@
 
 ### 📊 Daily Telegram Summary
 - One message per day at a configurable hour (default 08:00)
-- Contents: new devices, who was home + minutes, unusual activity, port changes, Wi-Fi news, honeypot hits
+- Contents: new devices, unapproved devices, who was home + minutes, internet uptime and outages, unusual activity, port changes, Wi-Fi news, honeypot hits
 - Preview button in the dashboard, "Send now" resets the 24 h period
 - Automatic retry (3×, 5 min apart) if Telegram is unreachable
 
@@ -54,10 +66,13 @@
 - All secrets stored only in flash (`config.txt`), never compiled into the binary
 
 ### 🖥️ Dashboard & Display
-- Responsive dark-theme web UI (works on desktop and phone)
+- Responsive web UI (works on desktop and phone) with dark, light and auto (follow the system) themes
 - Tabs: Dashboard · Devices · WiFi · Rogue AP · Services · Honeypot · Events · System
 - Dashboard: Internet status, online count, who's home, alerts, recent activity feed
-- Devices table: sorted (watched → online → idle → offline), filter, hide-offline toggle, summary line
+- Devices table: sortable columns, filter, hide-offline toggle, summary line; your sort, filter and theme are remembered
+- Select several devices to watch, unwatch or forget them at once; a ··· menu on each row has probe, rename (inline), Wake-on-LAN, copy IP/MAC and forget
+- Remove single entries everywhere: devices, monitored services and Wi-Fi log networks. Deletes show an **Undo** toast for 6 s before they are applied
+- Click any IP or MAC to copy it; keyboard shortcuts (`1`–`8` tabs, `/` search, `R` refresh, `T` theme, `?` help)
 - 128×64 OLED with 4 rotating pages: clock/network · device counts · internet status · who's home
 - MQTT publishing for Home Assistant / Node-RED integration
 
@@ -172,6 +187,23 @@ Log in with your `WEB_USER` / `WEB_PASS`.
 2. Message [@userinfobot](https://t.me/userinfobot) → copy your chat ID
 3. Enter both in the System tab of the dashboard (or in the defines at the top of the sketch)
 
+### Bot commands
+
+Message your bot (only your own chat id is obeyed; Telegram shows the command menu automatically):
+
+| Command | What it does |
+|---------|--------------|
+| `/status` | Internet, devices online, unknown devices, who's home, alerts |
+| `/who` | Watched devices: home since / away for how long |
+| `/unknown` | Devices you haven't approved yet |
+| `/approve <ip \| name \| mac \| all>` | Mark devices as yours |
+| `/scan` | Scan the network now and report when done |
+| `/net` | Internet uptime, latency and recent outages (24 h) |
+| `/mute [30m \| 2h]` | Pause routine alerts (default 1 h, max 24 h). ARP spoofing, evil twin and honeypot alerts still come through |
+| `/unmute` | Alerts back on |
+
+The bot checks for commands every 30 s (every 5 s for two minutes after a command). Each check briefly opens a secure connection, so the web page may pause for a second now and then. Switch commands off in the System tab if you don't use them.
+
 You'll receive alerts for:
 - New devices joining the network
 - Watched devices leaving or arriving
@@ -191,8 +223,9 @@ You'll receive alerts for:
 | `/devices.txt` | Device list: MAC, IP, name, capabilities, ports |
 | `/behav.bin` | 7-day behavior patterns per device |
 | `/aps.txt` | Wi-Fi network history |
+| `/net.bin` | 24 h internet latency/uptime history and the last 8 outages |
 | `/chheat.bin` | Channel crowding heatmap |
-| `/events.txt` | Event log (honeypot, ARP, alerts) |
+| `/events.log`, `/events.old` | Event log (honeypot, ARP, alerts, presence). Rolls over at 32 KB, so it never fills the flash |
 
 All files survive reboots and OTA updates. Pressing **Forget All** clears devices.txt and behav.bin.
 
@@ -255,6 +288,21 @@ Check your SDA/SCL wiring and the I²C address in the sketch (`0x3C` for most 12
 
 **Can I use this on an ESP32?**  
 The sketch is ESP8266-specific. An ESP32 port would unlock Wi-Fi monitor mode (attack detection), Bluetooth proximity, and dual-core operation for much more headroom. The ESP32-S3 with its 8 MB PSRAM is the recommended upgrade path.
+
+---
+
+## 🧪 Development
+
+Every pull request is checked by GitHub Actions (`.github/workflows/ci.yml`):
+
+- **Compile matrix**: the sketch is built for the NodeMCU with the default settings and with each feature flag switched (`ENABLE_OLED=0`, Telegram + MQTT off, `USE_ARP=0`, `RESOLVE_NAMES=0`, `ENABLE_ONLINE_OUI=1`).
+- **Unit tests**: `tests/run_tests.sh` builds the sketch's pure-logic block (device online/idle/offline state, behavior scoring, MAC vendor parsing) with `g++` and tests it on a normal PC. Run it locally the same way.
+
+Feature flags can be overridden at build time without editing the sketch:
+
+```
+arduino-cli compile --fqbn esp8266:esp8266:nodemcuv2 --build-property "compiler.cpp.extra_flags=-DENABLE_OLED=0" NetMonitor_PRO_v18
+```
 
 ---
 

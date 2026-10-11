@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit-tests:
+    name: Unit tests (PC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: tests/run_tests.sh
+
+  compile:
+    name: Compile (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            flags: ""
+          - name: no OLED
+            flags: "-DENABLE_OLED=0"
+          - name: no Telegram, no MQTT
+            flags: "-DENABLE_TELEGRAM=0 -DENABLE_MQTT=0"
+          - name: no ARP
+            flags: "-DUSE_ARP=0"
+          - name: no reverse-DNS
+            flags: "-DRESOLVE_NAMES=0"
+          - name: online OUI lookup
+            flags: "-DENABLE_ONLINE_OUI=1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: NetMonitor_PRO_v18   # arduino-cli wants the folder named after the .ino
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP8266 core and libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://arduino.esp8266.com/stable/package_esp8266com_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp8266:esp8266@3.1.2
+          arduino-cli lib install "Adafruit SSD1306@2.5.17" "Adafruit GFX Library@1.12.6" "Adafruit BusIO@1.17.4" "PubSubClient@2.8"
+      - name: Compile
+        # Same board options as the README: NodeMCU 1.0, 160 MHz, 4MB (FS:2MB OTA:~1019KB), lwIP v2 Higher Bandwidth
+        run: |
+          arduino-cli compile \
+            --fqbn "esp8266:esp8266:nodemcuv2:xtal=160,eesz=4M2M,ip=hb2f,ssl=all" \
+            --build-property "compiler.cpp.extra_flags=${{ matrix.flags }}" \
+            --warnings default \
+            NetMonitor_PRO_v18

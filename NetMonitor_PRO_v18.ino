@@ -22,12 +22,26 @@
  * ================================================================
  */
 
+// Feature flags. Edit the values here, or override any of them at build time
+// (e.g. arduino-cli --build-property "compiler.cpp.extra_flags=-DENABLE_OLED=0").
+#ifndef USE_ARP
 #define USE_ARP 1        // <-- set to 0 if ARP/lwIP code won't compile on your core
+#endif
+#ifndef RESOLVE_NAMES
 #define RESOLVE_NAMES 1  // <-- set to 0 if reverse-DNS name lookups cause any instability
+#endif
+#ifndef ENABLE_TELEGRAM
 #define ENABLE_TELEGRAM 1 // <-- set to 0 if the build runs out of IRAM/flash (removes TLS)
+#endif
+#ifndef ENABLE_ONLINE_OUI
 #define ENABLE_ONLINE_OUI 0 // <-- online vendor lookup disabled to keep RAM free for Telegram/MQTT (built-in 14219-prefix vendor table still works)
+#endif
+#ifndef ENABLE_MQTT
 #define ENABLE_MQTT 1       // <-- set to 0 if you don't install the "PubSubClient" library
+#endif
+#ifndef ENABLE_OLED
 #define ENABLE_OLED 1       // <-- set to 0 if you have no SSD1306 display (removes all OLED code and the Adafruit libraries)
+#endif
 
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
@@ -54,6 +68,15 @@ extern "C" {
   #include "lwip/netif.h"
 #endif
 }
+
+// Types for the pure-logic block further down. They sit up here because the Arduino IDE puts
+// its generated function prototypes above the first function, and those must see these types.
+// @hosttest-begin
+#include <stdint.h>
+struct NlNetBucket { uint16_t ms; uint8_t ok; uint8_t n; };
+#define NL_NET_BUCKETS 288
+#define NL_NET_PERIOD  300UL
+// @hosttest-end
 
 // ---------------- CONFIG ----------------
 const char* ssid     = "YOUR_WIFI_SSID";
@@ -98,6 +121,9 @@ int    honeypotPort = 2323;
 String tgToken = "";     // from @BotFather   e.g. 123456789:AAhd...
 String tgChatId = "";    // from @userinfobot e.g. 87654321
 bool   tgEnabled = true;
+bool   tgCmdOn = true;           // answer bot commands (/status, /who, ...) from your own chat
+unsigned long muteUntil = 0;     // epoch: routine Telegram alerts are muted until then (critical ones still go out)
+bool   scanRequested = false, tgScanReply = false;   // /scan from Telegram: run a sweep, then report back
 int    autoScanMin = 0;   // minutes between automatic device sweeps (0 = off)
 int    autoScanStart = 1; // first host octet for auto-sweep
 int    autoScanEnd = 254; // last host octet for auto-sweep
@@ -142,7 +168,7 @@ unsigned long lastSvcCheck = 0;
 
 // ---------------- Devices ----------------
 #define MAX_DEV 32   // plenty for a home network; each slot costs ~160 bytes of RAM
-struct Dev { bool used; String mac; String ip; String vendor; String name; String host; String caps; String ports; bool onlineTried; unsigned long first; unsigned long last; bool isNew; bool alertPending; bool watch; bool away; unsigned long since; };
+struct Dev { bool used; String mac; String ip; String vendor; String name; String host; String caps; String ports; bool onlineTried; unsigned long first; unsigned long last; bool isNew; bool alertPending; bool watch; bool away; unsigned long since; bool known; };
 Dev devices[MAX_DEV];
 
 // ---------------- Behavior learning (per device, by MAC slot) ----------------
@@ -179,6 +205,8 @@ int  learnDaysLeft(int i);
 String verifyPorts(const String& ip, const String& oldP, const String& newP); String capsFromPorts(const String& ports);
 void saveBehav(); void loadBehav(); void saveAps(); void loadAps();
 void envProcess(int n); void envFinishPending(); void envLoop(); void intelTick(); bool sendSummary();
+int unknownCount(); String unknownNames(int maxN); int devCountUsed(); int approveDevices(const String& macList, bool on);
+extern int enrichIdx;   // background enrichment cursor (defined with the discovery code)
 
 // ---------------- Events ----------------
 #define EVLOG 24
@@ -193,6 +221,138 @@ unsigned long lastOled = 0; int oledPage = 0;
 String currentView = "dash";       // last web tab the browser reported
 unsigned long lastViewMs = 0;      // when the browser last polled
 int lastWifiNets = 0, lastBestCh = 0, lastImpostors = -1;   // cached for the OLED
+
+// ================================================================
+//  PURE LOGIC  - plain C++ only (no String, no Arduino calls).
+//  tests/run_tests.sh copies everything between the @hosttest markers
+//  and unit-tests it on a PC, so keep this block self-contained.
+// ================================================================
+// @hosttest-begin
+// Device display state from epoch timestamps: 2 = online (seen in the last sweep, one missed
+// sweep allowed), 1 = idle (missed recent sweeps but inside the "away after" window, e.g. a
+// sleeping phone), 0 = offline/away. state > 0 drives presence alerts and behavior learning.
+static int nlDevState(unsigned long last, unsigned long lastScan, int awayMin, int autoScanMin) {
+    if (last < 100000) return 0;                    // never seen with a valid clock
+    if (lastScan <= last) return 2;
+    unsigned long gone = lastScan - last;
+    if (gone >= (unsigned long)awayMin * 60UL) return 0;
+    if (autoScanMin <= 0) return 2;
+    return gone <= (unsigned long)autoScanMin * 120UL + 30UL ? 2 : 1;
+}
+// Behavior pattern: 168 hourly slots per device, 2-bit score 0..3 packed four to a byte
+static int  nlBehavGet(const uint8_t* row, int s) { return (row[s >> 2] >> ((s & 3) * 2)) & 3; }
+static void nlBehavSet(uint8_t* row, int s, int v) { int sh = (s & 3) * 2; row[s >> 2] = (row[s >> 2] & ~(3 << sh)) | ((v & 3) << sh); }
+// Hourly update: seen this hour -> +2 (max 3), not seen -> -1 (min 0)
+static int  nlBehavStep(int v, bool seen) { if (seen) return v + 2 > 3 ? 3 : v + 2; return v > 0 ? v - 1 : 0; }
+static int  nlLearnDaysLeft(unsigned long learnFrom, unsigned long now, int days) {
+    if (learnFrom < 100000 || now < 100000) return days;
+    unsigned long el = now - learnFrom;
+    return el >= (unsigned long)days * 86400UL ? 0 : days - (int)(el / 86400UL);
+}
+// OUI (first 3 bytes) of "AA:BB:CC:..." in any case/separator. -1 = malformed,
+// -2 = locally administered (randomized, e.g. phone private Wi-Fi address).
+static long nlMacOui(const char* mac) {
+    uint32_t oui = 0; int got = 0;
+    for (int i = 0; i < 8 && mac[i] && got < 6; i++) { char ch = mac[i]; int v = -1;
+        if (ch >= '0' && ch <= '9') v = ch - '0'; else if (ch >= 'a' && ch <= 'f') v = ch - 'a' + 10; else if (ch >= 'A' && ch <= 'F') v = ch - 'A' + 10;
+        if (v >= 0) { oui = (oui << 4) | v; got++; } }
+    if (got < 6) return -1;
+    if ((oui >> 16) & 0x02) return -2;
+    return (long)oui;
+}
+// Internet history: a ring of 5-minute buckets covering 24 h. Each holds the average check
+// latency of the successful checks, how many succeeded and how many ran.
+// Move the ring forward to period p (= epoch / NL_NET_PERIOD), clearing every bucket skipped
+// since lastP (device off, no clock). A jump backwards or of a day or more clears everything.
+static void nlNetAdvance(NlNetBucket* r, uint32_t& lastP, uint32_t p) {
+    if (p == lastP) return;
+    if (lastP == 0 || p < lastP || p - lastP >= NL_NET_BUCKETS) { for (int i = 0; i < NL_NET_BUCKETS; i++) r[i] = NlNetBucket{0, 0, 0}; }
+    else for (uint32_t q = lastP + 1; q <= p; q++) r[q % NL_NET_BUCKETS] = NlNetBucket{0, 0, 0};
+    lastP = p;
+}
+static void nlNetRecord(NlNetBucket* r, uint32_t& lastP, uint32_t now, bool ok, uint16_t ms) {
+    uint32_t p = now / NL_NET_PERIOD; nlNetAdvance(r, lastP, p);
+    NlNetBucket& b = r[p % NL_NET_BUCKETS];
+    if (b.n == 255) return;                        // bucket full (can't happen at one check per 30 s)
+    b.n++;
+    if (ok) { b.ok++; b.ms = (uint16_t)(((uint32_t)b.ms * (b.ok - 1) + ms) / b.ok); }
+}
+// Uptime in per mille (-1 = no data) and average latency in ms (-1 = no successful check)
+static void nlNetStats(const NlNetBucket* r, int* upPermille, int* avgMs) {
+    uint32_t n = 0, ok = 0, sum = 0;
+    for (int i = 0; i < NL_NET_BUCKETS; i++) { n += r[i].n; ok += r[i].ok; sum += (uint32_t)r[i].ms * r[i].ok; }
+    *upPermille = n ? (int)(ok * 1000UL / n) : -1;
+    *avgMs = ok ? (int)(sum / ok) : -1;
+}
+// --- Tiny JSON readers for Telegram replies (no JSON library: it would cost RAM we don't have) ---
+// Signed 64-bit integer (Telegram chat ids for groups are like -1001234567890)
+static bool nlParseI64(const char* p, long long* out) {
+    bool neg = false; if (*p == '-') { neg = true; p++; }
+    if (*p < '0' || *p > '9') return false;
+    long long v = 0; while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+    *out = neg ? -v : v; return true;
+}
+static const char* nlFind(const char* js, const char* pat, bool last) {
+    const char* hit = 0; size_t pl = 0; while (pat[pl]) pl++;
+    for (const char* q = js; *q; q++) { size_t k = 0; while (k < pl && q[k] == pat[k]) k++; if (k == pl) { hit = q; if (!last) break; } }
+    return hit;
+}
+// Number right after pat, e.g. pat = "\"update_id\":" (first occurrence)
+static bool nlJsonNum(const char* js, const char* pat, long long* out) {
+    const char* h = nlFind(js, pat, false); if (!h) return false;
+    while (*pat) { pat++; h++; }
+    return nlParseI64(h, out);
+}
+// String value right after pat (which ends with the opening quote), unescaped into out as UTF-8.
+// last = use the last occurrence (the message text comes after any quoted reply_to_message).
+// Returns the length, or -1 if not found / not terminated.
+static int nlJsonStr(const char* js, const char* pat, bool last, char* out, int outLen) {
+    const char* h = nlFind(js, pat, last); if (!h || outLen < 1) return -1;
+    while (*pat) { pat++; h++; }
+    int n = 0;
+    while (*h && *h != '"') {
+        unsigned c = (unsigned char)*h++;
+        if (c == '\\') {
+            char e = *h++; if (!e) return -1;
+            if (e == 'n') c = '\n'; else if (e == 't') c = '\t'; else if (e == 'r') c = '\r'; else if (e == 'b' || e == 'f') c = ' ';
+            else if (e == 'u') {
+                c = 0; for (int i = 0; i < 4; i++) { char x = *h++; int v = (x >= '0' && x <= '9') ? x - '0' : (x >= 'a' && x <= 'f') ? x - 'a' + 10 : (x >= 'A' && x <= 'F') ? x - 'A' + 10 : -1; if (v < 0) return -1; c = (c << 4) | v; }
+                if (c >= 0xD800 && c <= 0xDFFF) { c = '?'; if (h[0] == '\\' && h[1] == 'u') h += 6; }   // emoji (surrogate pair): not needed for commands
+            } else c = (unsigned char)e;
+        }
+        char buf[3]; int bl;
+        if (c < 0x80) { buf[0] = (char)c; bl = 1; }
+        else if (c < 0x800) { buf[0] = (char)(0xC0 | (c >> 6)); buf[1] = (char)(0x80 | (c & 0x3F)); bl = 2; }
+        else { buf[0] = (char)(0xE0 | (c >> 12)); buf[1] = (char)(0x80 | ((c >> 6) & 0x3F)); buf[2] = (char)(0x80 | (c & 0x3F)); bl = 3; }
+        if (n + bl >= outLen) break;                   // truncate long text
+        for (int i = 0; i < bl; i++) out[n++] = buf[i];
+    }
+    if (*h != '"' && n + 1 < outLen) return -1;        // ran off the end of a cut-off reply
+    out[n] = 0; return n;
+}
+// "/mute" argument -> minutes: "" = 60, "90" or "90m" = 90, "2h" = 120, "1d" = 1440. -1 = invalid. Capped at 24 h.
+static int nlParseMinutes(const char* s) {
+    while (*s == ' ') s++;
+    if (!*s) return 60;
+    long v = 0; bool any = false; while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; any = true; if (v > 100000) return -1; }
+    if (!any) return -1;
+    while (*s == ' ') s++;
+    char u = *s; if (u >= 'A' && u <= 'Z') u += 32;
+    if (u == 'h') v *= 60; else if (u == 'd') v *= 1440; else if (u != 'm' && u != 0) return -1;
+    if (u) { s++; while (*s >= 'a' && *s <= 'z') s++; }   // allow "2hours", "30min"
+    while (*s == ' ') s++;
+    if (*s || v <= 0) return -1;
+    return v > 1440 ? 1440 : (int)v;
+}
+// @hosttest-end
+
+// Internet history state (types from the block above)
+NlNetBucket netHist[NL_NET_BUCKETS]; uint32_t netLastP = 0;   // 24 h latency/uptime history
+struct Outage { uint32_t start, dur; };
+#define MAX_OUTAGE 8
+Outage outages[MAX_OUTAGE];          // newest first, start = epoch, dur = seconds
+uint32_t netDownSince = 0;           // epoch the current outage began (0 = up, or clock unknown)
+int netLastMs = -1;                  // latency of the last successful check
 
 // ================================================================
 //  OUI VENDOR TABLE  - 14219 MAC prefixes, 167 brands (generated from the IEEE list via nmap)
@@ -1652,15 +1812,10 @@ const uint32_t OUI_TAB[] PROGMEM = {
 };
 const int NUM_OUI = sizeof(OUI_TAB) / sizeof(OUI_TAB[0]);
 String macVendor(const String& mac) {
-    if (mac.length() < 8) return "?";
-    char c1 = mac.charAt(1);
-    int second = (c1 >= 'a') ? (c1 - 'a' + 10) : (c1 >= 'A') ? (c1 - 'A' + 10) : (c1 - '0');
-    if (second & 0x02) return "Private (randomized)";   // locally-administered bit
-    uint32_t oui = 0; int got = 0;
-    for (unsigned int i = 0; i < 8 && got < 6; i++) { char ch = mac[i]; int v = -1;
-        if (ch >= '0' && ch <= '9') v = ch - '0'; else if (ch >= 'a' && ch <= 'f') v = ch - 'a' + 10; else if (ch >= 'A' && ch <= 'F') v = ch - 'A' + 10;
-        if (v >= 0) { oui = (oui << 4) | v; got++; } }
-    if (got < 6) return "?";
+    long o = nlMacOui(mac.c_str());
+    if (o == -1) return "?";
+    if (o == -2) return "Private (randomized)";   // locally-administered bit
+    uint32_t oui = (uint32_t)o;
     int lo = 0, hi = NUM_OUI - 1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2; uint32_t e = pgm_read_dword(&OUI_TAB[mid]); uint32_t k = e >> 8;
@@ -1702,10 +1857,97 @@ String uptimeStr() {
     unsigned long s = millis() / 1000, h = s / 3600; s %= 3600; unsigned long m = s / 60; s %= 60;
     char b[16]; sprintf(b, "%luh %02lum %02lus", h, m, s); return String(b);
 }
+// Events go to RAM (the last EVLOG, for the dashboard) and to /events.log, which rolls over to
+// /events.old at EVLOG_FILE_MAX so the log can never fill the flash (max ~2 x 32 KB).
+#define EVLOG_FILE_MAX 32768
+String eventStamp() {
+    time_t now = time(nullptr); if (now < 100000) return "--:--:--";
+    char b[20]; strftime(b, sizeof(b), "%d %b %H:%M:%S", localtime(&now)); return String(b);
+}
 void logEvent(const String& type, const String& detail) {
-    String line = timeString() + "|" + type + "|" + detail;
+    String line = eventStamp() + "|" + type + "|" + detail;
     evLog[evHead % EVLOG] = line; evHead++;
-    File f = LittleFS.open("/events.log", "a"); if (f) { f.println(line); f.close(); }
+    File f = LittleFS.open("/events.log", "a");
+    if (f) {
+        bool full = f.size() >= EVLOG_FILE_MAX; f.println(line); f.close();
+        if (full) { LittleFS.remove("/events.old"); LittleFS.rename("/events.log", "/events.old"); }
+    }
+}
+// Internet history survives reboots: saved hourly and after every outage
+void saveNet() {
+    File f = LittleFS.open("/net.bin", "w"); if (!f) return;
+    uint32_t magic = 0x4E455431;   // "NET1"
+    f.write((const uint8_t*)&magic, 4); f.write((const uint8_t*)&netLastP, 4);
+    f.write((const uint8_t*)netHist, sizeof(netHist)); f.write((const uint8_t*)outages, sizeof(outages));
+    f.close();
+}
+void loadNet() {
+    memset(netHist, 0, sizeof(netHist)); memset(outages, 0, sizeof(outages)); netLastP = 0;
+    File f = LittleFS.open("/net.bin", "r"); if (!f) return;
+    uint32_t magic = 0;
+    if (f.size() == 8 + sizeof(netHist) + sizeof(outages) && f.read((uint8_t*)&magic, 4) == 4 && magic == 0x4E455431) {
+        f.read((uint8_t*)&netLastP, 4); f.read((uint8_t*)netHist, sizeof(netHist)); f.read((uint8_t*)outages, sizeof(outages));
+    }
+    f.close();
+}
+String fmtDur(uint32_t sec) {
+    if (sec < 60) return String(sec) + " s";
+    if (sec < 3600) return String(sec / 60) + " min";
+    return String(sec / 3600) + " h " + String((sec % 3600) / 60) + " min";
+}
+// One line for the summary, /net and the dashboard: "99.8% up, avg 18 ms, 2 outages (longest 7 min)"
+String netSummaryLine() {
+    time_t now = time(nullptr);
+    if (now > 100000) nlNetAdvance(netHist, netLastP, now / NL_NET_PERIOD);
+    int up, avg; nlNetStats(netHist, &up, &avg);
+    if (up < 0) return F("no data yet");
+    String m = String(up / 10) + "." + String(up % 10) + F("% up, avg ") + (avg >= 0 ? String(avg) + " ms" : String("-"));
+    int cnt = 0; uint32_t longest = 0;
+    for (int i = 0; i < MAX_OUTAGE; i++) if (outages[i].start && (uint32_t)now - outages[i].start < 86400UL) { cnt++; if (outages[i].dur > longest) longest = outages[i].dur; }
+    if (netDownSince) m += F(", DOWN now for ") + fmtDur(now - netDownSince);
+    if (cnt) m += ", " + String(cnt) + (cnt == 1 ? F(" outage") : F(" outages")) + F(" (longest ") + fmtDur(longest) + ")";
+    return m;
+}
+// Every 30 s: time a TCP connect to 1.1.1.1:53 (fallback 8.8.8.8) and record it in the 24 h history.
+// Two failed checks in a row = outage (one lost packet isn't). No Telegram while down - it can't get
+// out anyway - one message on recovery says how long it was down instead.
+void checkInternet() {
+    if (WiFi.status() != WL_CONNECTED) return;          // our own Wi-Fi is down: not an internet outage
+    static uint8_t failStreak = 0; static uint32_t firstFail = 0;
+    WiFiClient c; c.setTimeout(1500);
+    unsigned long t0 = millis(); bool up = c.connect(IPAddress(1, 1, 1, 1), 53); unsigned long ms = millis() - t0;
+    if (!up) { c.stop(); t0 = millis(); up = c.connect(IPAddress(8, 8, 8, 8), 53); ms = millis() - t0; }
+    c.stop();
+    time_t now = time(nullptr); bool clock = now > 100000;
+    if (up) netLastMs = ms > 9999 ? 9999 : (int)ms;
+    if (clock) nlNetRecord(netHist, netLastP, now, up, up ? (uint16_t)netLastMs : 0);
+    if (!up) {
+        if (failStreak++ == 0) firstFail = clock ? now : 0;
+        if (netUp && failStreak >= 2) { netUp = false; netDownSince = firstFail; logEvent("INTERNET", F("Internet connection DOWN")); }
+        return;
+    }
+    failStreak = 0;
+    if (netUp) return;
+    netUp = true;
+    String m = F("Internet connection RESTORED");
+    if (netDownSince && clock && (uint32_t)now > netDownSince) {
+        uint32_t dur = now - netDownSince;
+        memmove(&outages[1], &outages[0], sizeof(Outage) * (MAX_OUTAGE - 1)); outages[0] = Outage{ netDownSince, dur };
+        time_t ds = netDownSince; char b[6]; strftime(b, sizeof(b), "%H:%M", localtime(&ds));
+        m += F(" - was down ") + fmtDur(dur) + F(" (since ") + b + ")";
+        saveNet();
+    }
+    netDownSince = 0;
+    logEvent("INTERNET", m); tgNotify(m);
+}
+// Boot: refill the RAM log with the newest lines from flash so the dashboard keeps its history
+void loadEvents() {
+    const char* files[] = { "/events.old", "/events.log" };
+    for (const char* fn : files) {
+        File f = LittleFS.open(fn, "r"); if (!f) continue;
+        while (f.available()) { String l = f.readStringUntil('\n'); l.trim(); if (l.length()) { evLog[evHead % EVLOG] = l; evHead++; } }
+        f.close(); yield();
+    }
 }
 
 // ---------------- Telegram push alerts ----------------
@@ -1716,39 +1958,199 @@ String urlencode(const String& s) {
         if (isalnum(c)) o += c; else { sprintf(b, "%%%02X", (uint8_t)c); o += b; } }
     return o;
 }
-bool tgSend(const String& msg) {
-    if (!tgEnabled) { Serial.println(F("[TG] disabled")); return false; }
-    if (tgToken.length() == 0 || tgChatId.length() == 0) { Serial.println(F("[TG] token/chat not set")); return false; }
-    if (WiFi.status() != WL_CONNECTED) { Serial.println(F("[TG] WiFi not connected")); return false; }
-    if (ESP.getFreeHeap() < 18000) { Serial.printf("[TG] low RAM (%u), skipping\n", ESP.getFreeHeap()); return false; }
-    Serial.printf("[TG] heap=%u, connecting to api.telegram.org...\n", ESP.getFreeHeap());
+// One HTTPS GET to the Telegram Bot API. Returns 2 = reply read and "ok":true,
+// 1 = request fully sent but the reply couldn't be read, 0 = not sent or Telegram refused it.
+// Why 1 exists: the TLS receive buffer is small to save RAM, and Telegram echoes the whole message
+// back. For a long message (the daily summary) that reply doesn't fit and can't be decrypted, even
+// though the message was delivered. Retrying on that sent duplicates, so callers treat 1 as sent.
+int tgCall(const String& path, String& resp, unsigned int keep, int rxBuf) {
+    resp = "";
+    if (!tgEnabled) { Serial.println(F("[TG] disabled")); return 0; }
+    if (tgToken.length() == 0 || tgChatId.length() == 0) { Serial.println(F("[TG] token/chat not set")); return 0; }
+    if (WiFi.status() != WL_CONNECTED) { Serial.println(F("[TG] WiFi not connected")); return 0; }
+    if (ESP.getFreeHeap() < (uint32_t)(17000 + rxBuf)) { Serial.printf("[TG] low RAM (%u), skipping\n", ESP.getFreeHeap()); return 0; }
     WiFiClientSecure client; client.setInsecure();
-    client.setBufferSizes(1024, 512);   // small TLS buffers so it fits in RAM (default 16K stalls)
+    client.setBufferSizes(rxBuf, 512);   // small TLS buffers so it fits in RAM (default 16K stalls)
     client.setTimeout(10000);
-    if (!client.connect("api.telegram.org", 443)) { Serial.println("[TG] CONNECT FAILED (TLS/RAM/network)"); client.stop(); return false; }
-    Serial.println(F("[TG] connected, sending..."));
-    String path = "/bot" + tgToken + "/sendMessage?chat_id=" + tgChatId + "&text=" + urlencode(String(F("[NetMonitor] ")) + msg);
-    client.print(String("GET ") + path + " HTTP/1.1\r\nHost: api.telegram.org\r\n" +
-                 "User-Agent: ESP8266\r\nConnection: close\r\n\r\n");
+    if (!client.connect("api.telegram.org", 443)) { Serial.println(F("[TG] CONNECT FAILED (TLS/RAM/network)")); client.stop(); return 0; }
+    String req = String(F("GET ")) + path + F(" HTTP/1.1\r\nHost: api.telegram.org\r\nUser-Agent: ESP8266\r\nConnection: close\r\n\r\n");
+    if (client.print(req) != req.length()) { Serial.println(F("[TG] request not fully sent")); client.stop(); return 0; }
     unsigned long t = millis();
-    String resp = "";
     while (client.connected() && millis() - t < 10000) {
-        while (client.available()) { char c = client.read(); if (resp.length() < 500) resp += c; }
+        while (client.available()) { char c = client.read(); if (resp.length() < keep) resp += c; }
         yield();
     }
     client.stop();
-    int s = resp.indexOf(' ');
-    Serial.println(String(F("[TG] HTTP status line: ")) + resp.substring(0, resp.indexOf('\n') > 0 ? resp.indexOf('\n') : resp.length()));
-    if (resp.indexOf("\"ok\":true") >= 0) { Serial.println("[TG] SUCCESS - message sent"); return true; }
-    else if (resp.indexOf("chat not found") >= 0) Serial.println(F("[TG] ERROR: chat not found -> wrong Chat ID, or you never messaged the bot"));
-    else if (resp.indexOf("Unauthorized") >= 0 || resp.indexOf("401") >= 0) Serial.println("[TG] ERROR: Unauthorized -> bad/incomplete token");
-    else if (resp.length() == 0) Serial.println(F("[TG] ERROR: no response (connection dropped)"));
-    else Serial.println(String(F("[TG] Unexpected reply (first part): ")) + resp.substring(resp.indexOf("{") >= 0 ? resp.indexOf("{") : 0, 200));
-    return false;
+    int nl = resp.indexOf('\n');
+    Serial.println(String(F("[TG] HTTP status line: ")) + resp.substring(0, nl > 0 ? nl : resp.length()));
+    if (resp.indexOf("\"ok\":true") >= 0) return 2;
+    if (resp.indexOf("chat not found") >= 0) Serial.println(F("[TG] ERROR: chat not found -> wrong Chat ID, or you never messaged the bot"));
+    else if (resp.indexOf("Unauthorized") >= 0 || resp.startsWith("HTTP/1.1 401")) Serial.println(F("[TG] ERROR: Unauthorized -> bad/incomplete token"));
+    if (resp.indexOf("\"ok\":false") >= 0 || resp.startsWith("HTTP/1.1 4")) return 0;
+    Serial.println(resp.length() ? F("[TG] reply not understood - request was sent") : F("[TG] reply unreadable (too big for the TLS buffer) - request was sent"));
+    return 1;
+}
+bool tgSend(const String& msg) {
+    String resp;
+    int r = tgCall("/bot" + tgToken + "/sendMessage?chat_id=" + tgChatId + "&text=" + urlencode(String(F("[NetMonitor] ")) + msg), resp, 500, 1024);
+    if (r == 2) Serial.println(F("[TG] SUCCESS - message sent"));
+    return r > 0;
+}
+
+// ---------------- Telegram bot commands ----------------
+// Polls getUpdates (one message at a time, so replies stay small) every 30 s, every 5 s for two
+// minutes after a command. Only messages from the configured chat id are obeyed.
+long long tgNextOffset = 0;          // next update_id to ask for (0 = whatever is pending)
+unsigned long lastTgPoll = 0, tgFastUntil = 0;
+uint8_t tgUnreadable = 0, tgRegTries = 0;
+bool tgCmdsRegistered = false;
+String tgHandleCommand(String t);
+// Register the command list once per boot so Telegram shows a menu with descriptions
+void tgRegisterCommands() {
+    String c = F("[{\"command\":\"status\",\"description\":\"Internet, devices and alerts\"},{\"command\":\"who\",\"description\":\"Who is home\"},"
+                 "{\"command\":\"unknown\",\"description\":\"Devices you have not approved\"},{\"command\":\"approve\",\"description\":\"approve <ip | name | all>\"},"
+                 "{\"command\":\"scan\",\"description\":\"Scan the network now\"},{\"command\":\"net\",\"description\":\"Internet uptime and latency, 24 h\"},"
+                 "{\"command\":\"mute\",\"description\":\"mute [30m | 2h] routine alerts\"},{\"command\":\"unmute\",\"description\":\"Alerts back on\"},"
+                 "{\"command\":\"help\",\"description\":\"All commands\"}]");
+    String resp;
+    if (tgCall("/bot" + tgToken + "/setMyCommands?commands=" + urlencode(c), resp, 300, 1024) > 0 || ++tgRegTries >= 3) tgCmdsRegistered = true;
+}
+void tgPoll() {
+    String path = "/bot" + tgToken + F("/getUpdates?limit=1&timeout=0&allowed_updates=%5B%22message%22%5D");
+    if (tgNextOffset) path += "&offset=" + String(tgNextOffset);
+    String resp; int r = tgCall(path, resp, 1600, 2048);
+    if (r == 0) return;
+    if (r == 1) {   // reply unreadable: a very long message is first in the queue. Update ids count up by one, so skip it.
+        if (++tgUnreadable >= 2 && tgNextOffset) { tgNextOffset++; tgUnreadable = 0; logEvent("SYS", F("Telegram: skipped a message too long to read")); }
+        return;
+    }
+    tgUnreadable = 0;
+    const char* js = resp.c_str(); long long uid = 0, chat = 0, mine = 0, date = 0;
+    if (!nlJsonNum(js, "\"update_id\":", &uid)) return;          // nothing new
+    tgNextOffset = uid + 1;                                       // confirms this update with Telegram on the next poll
+    tgFastUntil = millis() + 120000UL;                            // something arrived: poll every 5 s for a while
+    nlJsonNum(js, "\"chat\":{\"id\":", &chat); nlJsonNum(js, "\"date\":", &date);
+    char text[160];
+    if (nlJsonStr(js, "\"text\":\"", true, text, sizeof(text)) < 0) return;   // stickers, photos, ...
+    if (!nlParseI64(tgChatId.c_str(), &mine) || chat != mine) { logEvent("SYS", F("Telegram: ignored a command from a chat that isn't yours")); return; }
+    time_t now = time(nullptr);
+    if (now > 100000 && date > 0 && (long long)now - date > 300) { Serial.println(F("[TG] old command (sent while offline) ignored")); return; }
+    Serial.println(String(F("[TG] command: ")) + text);
+    String reply = tgHandleCommand(String(text));
+    if (reply.length()) tgSend(reply);
+}
+void tgLoop() {
+    if (!tgCmdOn || !tgEnabled || !tgToken.length() || !tgChatId.length() || !netUp || WiFi.status() != WL_CONNECTED) return;
+    if (enrichIdx >= 0 || envBusy || scanRequested) return;       // don't stack a TLS session on top of a scan
+    unsigned long iv = (long)(tgFastUntil - millis()) > 0 ? 5000UL : 30000UL;
+    if (lastTgPoll && millis() - lastTgPoll < iv) return;
+    lastTgPoll = millis(); if (!lastTgPoll) lastTgPoll = 1;
+    if (!tgCmdsRegistered) tgRegisterCommands(); else tgPoll();
 }
 #else
 inline bool tgSend(const String&) { return false; }
+inline void tgLoop() {}
 #endif
+bool alertsMuted() { time_t now = time(nullptr); return muteUntil && now > 100000 && (unsigned long)now < muteUntil; }
+// Routine alerts go through here and respect /mute. Critical ones (ARP spoofing, honeypot,
+// evil twin) call tgSend() directly so they always get through.
+bool tgNotify(const String& m) { if (alertsMuted()) { Serial.println(F("[TG] muted - not sent")); return false; } return tgSend(m); }
+String hhmm(time_t t) { char b[6]; strftime(b, sizeof(b), "%H:%M", localtime(&t)); return String(b); }
+// Find devices by ip, mac, name or hostname (exact first, then a unique partial match on the name)
+int findDevices(const String& q, int* idx, int maxN) {
+    int n = 0; String ql = q; ql.toLowerCase();
+    for (int i = 0; i < MAX_DEV && n < maxN; i++) if (devices[i].used) {
+        Dev& d = devices[i]; String nm = d.name, hs = d.host; nm.toLowerCase(); hs.toLowerCase();
+        if (d.ip == q || d.mac.equalsIgnoreCase(q) || (nm.length() && nm == ql) || (hs.length() && hs == ql)) idx[n++] = i;
+    }
+    if (n) return n;
+    for (int i = 0; i < MAX_DEV && n < maxN; i++) if (devices[i].used) {
+        String lb = devLabel(devices[i]); lb.toLowerCase(); if (lb.indexOf(ql) >= 0) idx[n++] = i;
+    }
+    return n;
+}
+String tgHandleCommand(String t) {
+    t.trim();
+    if (!t.startsWith("/")) return F("Send /help to see what I can do.");
+    int sp = t.indexOf(' ');
+    String cmd = sp < 0 ? t : t.substring(0, sp), arg = sp < 0 ? String("") : t.substring(sp + 1);
+    arg.trim(); int at = cmd.indexOf('@'); if (at > 0) cmd = cmd.substring(0, at);   // "/status@MyBot" in groups
+    cmd.toLowerCase();
+    time_t now = time(nullptr);
+    if (cmd == "/help" || cmd == "/start")
+        return F("Commands:\n/status - internet, devices, alerts\n/who - who is home\n/unknown - devices you haven't approved\n"
+                 "/approve <ip | name | all> - mark devices as yours\n/scan - scan the network now\n/net - internet uptime + latency (24 h)\n"
+                 "/mute [30m | 2h] - pause routine alerts (default 1 h)\n/unmute - alerts back on");
+    if (cmd == "/status") {
+        int watched = 0, home = 0;
+        for (int i = 0; i < MAX_DEV; i++) if (devices[i].used && devices[i].watch) { watched++; if (devOnline(devices[i])) home++; }
+        String m = String(F("Internet: ")) + (netUp ? "UP" : "DOWN") + (netUp && netLastMs >= 0 ? " (" + String(netLastMs) + " ms)" : String(""));
+        m += F("\nDevices: ") + String(onlineCount()) + F(" online of ") + String(devCountUsed());
+        if (int u = unknownCount()) m += F("\nUnknown: ") + String(u) + F(" - see /unknown"); else m += F("\nUnknown: none");
+        if (watched) m += F("\nHome: ") + String(home) + " of " + String(watched) + F(" watched - see /who");
+        if (arpAlert) m += F("\n!! ARP alert: ") + arpMsg;
+        if (honeypotEnabled) m += F("\nHoneypot hits: ") + String(honeypotHits);
+        if (alertsMuted()) m += F("\nRoutine alerts muted until ") + hhmm((time_t)muteUntil);
+        m += F("\nUptime ") + uptimeStr() + F(", free RAM ") + String(ESP.getFreeHeap() / 1024) + " KB";
+        return m;
+    }
+    if (cmd == "/who") {
+        String m = "";
+        for (int i = 0; i < MAX_DEV; i++) if (devices[i].used && devices[i].watch) {
+            Dev& d = devices[i]; bool on = devOnline(d);
+            m += "\n" + devLabel(d) + ": " + (on ? "home" : "away") + (on ? (d.since > 100000 ? " since " + hhmm((time_t)d.since) : String(""))
+                                                                      : (d.last > 100000 && now > 100000 ? ", last seen " + fmtDur(now - d.last) + " ago" : String("")));
+        }
+        return m.length() ? "Who's home:" + m : String(F("No watched devices yet. Press WATCH on your phones in the Devices tab."));
+    }
+    if (cmd == "/unknown") {
+        String m = ""; int n = 0;
+        for (int i = 0; i < MAX_DEV; i++) if (devices[i].used && !devices[i].known) {
+            if (++n > 12) { m += F("\n..."); break; }
+            Dev& d = devices[i]; m += "\n" + devLabel(d) + "  " + d.ip + "  " + d.vendor + (devOnline(d) ? "" : " (offline)");
+        }
+        return n ? String(n) + F(" unknown device(s):") + m + F("\n\nApprove: /approve <ip or name>, or /approve all")
+                 : String(F("Every device is approved. Nothing unknown on your network."));
+    }
+    if (cmd == "/approve") {
+        if (!arg.length()) return F("Usage: /approve <ip | name | mac | all>");
+        String macs = "";
+        if (arg.equalsIgnoreCase("all")) { for (int i = 0; i < MAX_DEV; i++) if (devices[i].used && !devices[i].known) macs += devices[i].mac + ","; }
+        else {
+            int idx[4]; int n = findDevices(arg, idx, 4);
+            if (n == 0) return "No device matches \"" + arg + "\". See /unknown.";
+            if (n > 1) { String m = F("Several devices match - be more specific:"); for (int k = 0; k < n; k++) m += "\n" + devLabel(devices[idx[k]]) + "  " + devices[idx[k]].ip; return m; }
+            if (devices[idx[0]].known) return devLabel(devices[idx[0]]) + F(" is already approved.");
+            macs = devices[idx[0]].mac;
+        }
+        int c = approveDevices(macs, true);
+        return c ? "Approved " + String(c) + (c == 1 ? F(" device.") : F(" devices.")) + (unknownCount() ? F(" Still unknown: /unknown") : F(" Nothing unknown left.")) : String(F("Nothing to approve."));
+    }
+    if (cmd == "/scan") {
+        if (scanRequested || enrichIdx >= 0) return F("A scan is already running - I'll report when it's done.");
+        scanRequested = true; tgScanReply = true;
+        return F("Scanning the network... I'll message you when it's done.");
+    }
+    if (cmd == "/net") {
+        String m = String(F("Internet: ")) + (netUp ? "UP" : "DOWN") + (netLastMs >= 0 ? ", last check " + String(netLastMs) + " ms" : String(""));
+        m += F("\nLast 24 h: ") + netSummaryLine();
+        for (int i = 0; i < MAX_OUTAGE && i < 5; i++) if (outages[i].start) {
+            time_t st = outages[i].start; char b[16]; strftime(b, sizeof(b), "%d %b %H:%M", localtime(&st));
+            m += (i ? String("\n  ") : String(F("\nRecent outages:\n  "))) + b + " - " + fmtDur(outages[i].dur);
+        }
+        return m;
+    }
+    if (cmd == "/mute") {
+        int mins = nlParseMinutes(arg.c_str());
+        if (mins < 0) return F("Usage: /mute, /mute 30m, /mute 2h (max 24 h)");
+        if (now < 100000) return F("The clock isn't set yet - try again in a minute.");
+        muteUntil = now + mins * 60UL;
+        logEvent("SYS", "Routine alerts muted for " + fmtDur(mins * 60UL));
+        return "Routine alerts muted until " + hhmm((time_t)muteUntil) + F(". Critical alerts (ARP spoofing, evil twin, honeypot) still come through. /unmute to undo.");
+    }
+    if (cmd == "/unmute") { muteUntil = 0; logEvent("SYS", F("Alerts unmuted")); return F("Alerts are back on."); }
+    return "Unknown command " + cmd + F(". Send /help.");
+}
 
 // ---------------- config persistence ----------------
 void saveConfig() {
@@ -1760,6 +2162,7 @@ void saveConfig() {
     f.println(String(F("homebssid=")) + homeBSSID);
     f.println(String(F("tgtoken=")) + tgToken);
     f.println("tgchat=" + tgChatId);
+    f.println(String(F("tgcmd=")) + (tgCmdOn ? "1" : "0"));
     f.println(String(F("automin=")) + String(autoScanMin));
     f.println(String(F("awaymin=")) + String(awayMin));
     f.println("sumon=" + String(sumOn ? 1 : 0));
@@ -1799,6 +2202,7 @@ void loadConfig() {
         else if (k == "homebssid") homeBSSID = v;
         else if (k == "tgtoken") tgToken = v;
         else if (k == "tgchat") tgChatId = v;
+        else if (k == "tgcmd") tgCmdOn = (v == "1");
         else if (k == "automin") autoScanMin = v.toInt();
         else if (k == "awaymin") { awayMin = v.toInt(); if (awayMin < 3) awayMin = 3; }
         else if (k == "sumon") sumOn = (v.toInt() == 1);
@@ -1833,7 +2237,7 @@ void saveDevices() {
     f.println("#scan|" + String(lastDeviceScanEpoch));
     for (int i = 0; i < MAX_DEV; i++) if (devices[i].used)
         f.println(devices[i].mac + "|" + devices[i].ip + "|" + String(devices[i].first) + "|" + String(devices[i].last) + "|" + devices[i].name
-                  + "|" + devices[i].host + "|" + devices[i].caps + "|" + devices[i].ports + "|" + (devices[i].watch ? "1" : "0"));
+                  + "|" + devices[i].host + "|" + devices[i].caps + "|" + devices[i].ports + "|" + (devices[i].watch ? "1" : "0") + "|" + (devices[i].known ? "1" : "0"));
     f.close();
 }
 void loadDevices() {
@@ -1851,6 +2255,7 @@ void loadDevices() {
         int p6 = (p5 >= 0) ? line.indexOf('|', p5 + 1) : -1;
         int p7 = (p6 >= 0) ? line.indexOf('|', p6 + 1) : -1;
         int p8 = (p7 >= 0) ? line.indexOf('|', p7 + 1) : -1;
+        int p9 = (p8 >= 0) ? line.indexOf('|', p8 + 1) : -1;
         devices[di].used = true;
         devices[di].mac = line.substring(0, p1);
         devices[di].ip = line.substring(p1 + 1, p2);
@@ -1860,7 +2265,8 @@ void loadDevices() {
         devices[di].host  = (p5 >= 0) ? line.substring(p5 + 1, p6 >= 0 ? p6 : line.length()) : "";
         devices[di].caps  = (p6 >= 0) ? line.substring(p6 + 1, p7 >= 0 ? p7 : line.length()) : "";
         devices[di].ports = (p7 >= 0) ? line.substring(p7 + 1, p8 >= 0 ? p8 : line.length()) : "";
-        devices[di].watch = (p8 >= 0) && line.substring(p8 + 1) == "1";
+        devices[di].watch = (p8 >= 0) && line.substring(p8 + 1, p9 >= 0 ? p9 : line.length()) == "1";
+        devices[di].known = (p9 < 0) || line.substring(p9 + 1) == "1";   // files from before approval existed: trust what's there
         devices[di].away = false; devices[di].since = 0;
         devices[di].onlineTried = false;
         devices[di].vendor = macVendor(devices[di].mac);
@@ -1871,21 +2277,8 @@ void loadDevices() {
 }
 // Online = seen by the most recent scan, or within the "away after" window before it.
 // Same rule for the table, dashboard, OLED and MQTT so they always agree.
-bool devOnline(const Dev& d) {
-    if (d.last < 100000) return false;
-    if (lastDeviceScanEpoch <= d.last) return true;
-    return (lastDeviceScanEpoch - d.last) < (unsigned long)awayMin * 60UL;
-}
-// Display state: 2 = online (seen in the last sweep, one missed sweep allowed),
-// 1 = idle (missed recent sweeps but within the "away after" time, e.g. a sleeping phone),
-// 0 = offline/away. devOnline() above (= state > 0) still drives presence alerts and
-// behavior learning, so a phone that dozes off for a few minutes doesn't trigger LEFT/ARRIVED.
-int devState(const Dev& d) {
-    if (!devOnline(d)) return 0;
-    if (autoScanMin <= 0 || lastDeviceScanEpoch <= d.last) return 2;
-    unsigned long grace = (unsigned long)autoScanMin * 120UL + 30UL;
-    return (lastDeviceScanEpoch - d.last) <= grace ? 2 : 1;
-}
+int devState(const Dev& d) { return nlDevState(d.last, lastDeviceScanEpoch, awayMin, autoScanMin); }
+bool devOnline(const Dev& d) { return devState(d) > 0; }
 String devLabel(const Dev& d) { return d.name.length() ? d.name : (d.host.length() ? d.host : d.ip); }
 void upsertDevice(const String& mac, const String& ip) {
     unsigned long now = time(nullptr);
@@ -1901,6 +2294,7 @@ void upsertDevice(const String& mac, const String& ip) {
     for (int i = 0; i < MAX_DEV; i++) if (!devices[i].used) {
         devices[i].used = true; devices[i].mac = mac; devices[i].ip = ip;
         devices[i].vendor = macVendor(mac); devices[i].name = ""; devices[i].host = ""; devices[i].caps = ""; devices[i].ports = ""; devices[i].onlineTried = false; devices[i].first = now; devices[i].last = now; devices[i].isNew = true; devices[i].watch = false; devices[i].away = false; devices[i].since = now;
+        devices[i].known = baselineScan;   // the baseline scan (first run / after Forget All) is your own gear
         resetBehav(i); seenHour[i] = true;
         lastAlert = String(F("New device ")) + mac + " (" + devices[i].vendor + ") @ " + ip;
         logEvent("DEVICE", lastAlert);
@@ -1916,7 +2310,7 @@ void startHoneypot(int port) { honeypot.stop(); honeypot = WiFiServer(port); hon
 void stopHoneypot() { honeypot.stop(); honeypotEnabled = false; }
 void honeypotLoop() {
     if (!honeypotEnabled) return;
-    WiFiClient c = honeypot.available();
+    WiFiClient c = honeypot.accept();
     if (c) { honeypotHits++; String ipS = c.remoteIP().toString(); logEvent("HONEYPOT", String(F("Probe from ")) + ipS + " :" + String(honeypotPort)); tgSend(String(F("Honeypot probe from ")) + ipS);
         c.println(F("Authorized access only. Login:")); delay(5); c.stop(); }
 }
@@ -2153,12 +2547,19 @@ void enrichStep() {
             String nm = d.name.length() ? d.name : (d.host.length() ? d.host : String("(unnamed)"));
             body += "\n\n" + nm + "\n" + d.ip + "  " + d.mac + "\n" + d.vendor;
             if (d.caps.length()) body += " | " + d.caps;
+            if (!d.known) body += String(F("\nApprove: /approve ")) + d.ip;
             if (!baselineScan) { dNew++; addDigest(String(F("New device: ")) + nm + " " + d.ip + " (" + d.vendor + ")"); }
         }
         String msg = "";
         if (tgQueue.length()) { msg = String(F("Activity:")) + tgQueue; tgQueue = ""; }
         if (cnt > 0) { if (msg.length()) msg += "\n\n"; msg += (baselineScan ? "Baseline scan: " + String(cnt) + F(" devices") : (cnt == 1 ? String("New device") : String(cnt) + F(" new devices"))) + body; }
-        if (msg.length()) tgSend(msg);
+        if (tgScanReply) {          // /scan from Telegram: always answer, even when muted or nothing is new
+            tgScanReply = false;
+            int u = unknownCount();
+            msg += String(msg.length() ? "\n\n" : "") + F("Scan finished: ") + String(onlineCount()) + F(" online of ") + String(devCountUsed())
+                 + (u ? ", " + String(u) + F(" unknown - /unknown") : String(F(", nothing unknown")));
+            tgSend(msg);
+        } else if (msg.length()) tgNotify(msg);
         baselineScan = false; baselineNew = 0;
         return;
     }
@@ -2269,6 +2670,7 @@ const char index_html[] PROGMEM = R"rawliteral(
  .hero{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:18px;}
  .hero .card{padding:16px;} .hero .v{font-size:28px;} .hero .sub{color:var(--dim);font-size:11px;margin-top:6px;}
  .card.bad{border-color:var(--warn);box-shadow:0 0 12px rgba(255,77,77,.35);} .card.bad .v{color:var(--warn);text-shadow:0 0 8px var(--warn);}
+ .card.warn{border-color:var(--amber);} .card.warn .v{color:var(--amber);text-shadow:0 0 8px var(--amber);}
  .people{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px;margin-bottom:18px;}
  .person{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--fg);padding:12px;}
  .person.away{border-left-color:var(--warn);opacity:.75;} .person .n{font-size:15px;margin-bottom:4px;}
@@ -2287,10 +2689,32 @@ const char index_html[] PROGMEM = R"rawliteral(
  .modal{position:fixed;inset:0;background:rgba(0,0,0,.78);display:none;align-items:center;justify-content:center;z-index:9;} .modal.show{display:flex;}
  .modal .box{background:var(--panel);border:1px solid var(--line);padding:16px;max-width:820px;width:95%;max-height:90vh;overflow:auto;box-shadow:0 0 24px rgba(0,255,156,.15);}
  .tag.BEHAVIOR{color:#c9f;} .tag.PORTS{color:var(--warn);} .tag.WIFI{color:#6cf;} .tag.SUMMARY{color:var(--dim);}
- .cap{display:inline-block;background:#07221a;border:1px solid var(--line);color:var(--fg);padding:1px 6px;margin:1px;font-size:10px;border-radius:3px;}
+ .cap{display:inline-block;background:var(--capbg);border:1px solid var(--line);color:var(--fg);padding:1px 6px;margin:1px;font-size:10px;border-radius:3px;}
+ :root{--cell:#0a1a14;--capbg:#07221a;--deep:#000;--logfg:#9fe;}
+ :root[data-theme=light]{--bg:#f3f6f5;--panel:#fff;--line:#d3dfda;--fg:#00774b;--dim:#5b707a;--warn:#cf2c2c;--amber:#a86400;--cell:#e5ede9;--capbg:#e4f4ec;--deep:#fbfdfc;--logfg:#24434a;}
+ :root[data-theme=light] body{background-image:none;} :root[data-theme=light] *{text-shadow:none!important;}
+ .log,.feed,input,canvas{background:var(--deep);} .log{color:var(--logfg);}
+ button.pill{background:none;cursor:pointer;font-family:inherit;} button.pill:hover{color:var(--fg);border-color:var(--fg);}
+ .tw{overflow-x:auto;-webkit-overflow-scrolling:touch;}
+ #toasts{position:fixed;right:14px;bottom:14px;display:flex;flex-direction:column;gap:8px;z-index:30;width:min(360px,calc(100vw - 28px));}
+ .toast{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--fg);padding:8px 10px;display:flex;gap:8px;align-items:center;box-shadow:0 6px 20px rgba(0,0,0,.45);animation:tin .18s ease-out;}
+ .toast.err{border-left-color:var(--warn);} .toast .msg{flex:1;word-break:break-word;} .toast .x{background:none;border:none;color:var(--dim);cursor:pointer;font-size:16px;line-height:1;padding:0 2px;}
+ @keyframes tin{from{transform:translateY(8px);opacity:0}to{transform:none;opacity:1}}
+ .bulk{display:none;position:sticky;top:0;z-index:5;background:var(--panel);border:1px solid var(--fg);padding:6px 10px;margin-top:8px;align-items:center;gap:6px;flex-wrap:wrap;} .bulk.show{display:flex;}
+ th.sort{cursor:pointer;user-select:none;white-space:nowrap;} th.sort:hover{color:var(--fg);} th .arr{color:var(--fg);margin-left:3px;}
+ input.ck{width:auto;margin:0;cursor:pointer;accent-color:var(--fg);} tr.sel td{background:rgba(0,255,156,.07);}
+ .copy{cursor:copy;} .copy:hover{text-decoration:underline dotted;}
+ input.inl{width:160px;padding:3px 5px;}
+ button.danger{color:var(--warn);} button.act.danger:hover{background:var(--warn);color:#fff;box-shadow:0 0 10px var(--warn);}
+ #rowMenu{position:fixed;display:none;z-index:25;background:var(--panel);border:1px solid var(--line);min-width:160px;box-shadow:0 8px 24px rgba(0,0,0,.5);}
+ #rowMenu.show{display:block;} #rowMenu button{display:block;width:100%;text-align:left;background:none;border:none;color:var(--fg);padding:8px 12px;font-family:inherit;font-size:11px;cursor:pointer;letter-spacing:1px;}
+ #rowMenu button:hover,#rowMenu button:focus{background:var(--fg);color:var(--bg);outline:none;} #rowMenu button.danger{color:var(--warn);} #rowMenu button.danger:hover{background:var(--warn);color:#fff;} #rowMenu hr{border:none;border-top:1px solid var(--line);margin:3px 0;}
+ kbd{border:1px solid var(--line);border-bottom-width:2px;padding:0 5px;border-radius:3px;font-family:inherit;font-size:11px;}
 </style></head><body>
 <header><h1>&#9741; NETMONITOR PRO<span style="font-size:11px;color:var(--dim)">v18</span></h1>
- <span class="pill" id="pillIp">--</span><span class="pill">netmonitor.local</span><span class="pill" id="pillClk">--:--:--</span></header>
+ <span class="pill" id="pillIp">--</span><span class="pill">netmonitor.local</span><span class="pill" id="pillClk">--:--:--</span>
+ <span class="pill" id="pillMute" style="display:none;color:var(--amber);border-color:var(--amber);cursor:pointer" onclick="mute(0)" title="Click to unmute">&#128263; alerts muted</span>
+ <span style="flex:1"></span><button class="pill" id="thBtn" onclick="cycleTheme()" title="Theme (T)">theme</button><button class="pill" onclick="showHelp()" title="Keyboard shortcuts (?)">?</button></header>
 <div id="banner"></div>
 <nav>
  <button class="active" data-tab="dash" onclick="tab('dash',this)">Dashboard</button>
@@ -2308,8 +2732,13 @@ const char index_html[] PROGMEM = R"rawliteral(
    <div class="card" id="cNet"><div class="k">Internet</div><div class="v" id="dNet">--</div><div class="sub" id="dNetSub">checked every 30s</div></div>
    <div class="card"><div class="k">Devices online</div><div class="v" id="dDev">--</div><div class="sub" id="dDevSub">--</div></div>
    <div class="card"><div class="k">Who's home</div><div class="v" id="dHome">--</div><div class="sub" id="dHomeSub">press WATCH on a device</div></div>
+   <div class="card" id="cUnk" style="cursor:pointer" onclick="showUnknown()" title="Show devices you haven't approved"><div class="k">Unknown devices</div><div class="v" id="dUnk">--</div><div class="sub" id="dUnkSub">devices you haven't approved</div></div>
    <div class="card" id="cAlert"><div class="k">Alerts</div><div class="v" id="dAlert">none</div><div class="sub" id="dAlertSub">ARP / rogue AP / honeypot</div></div>
   </div>
+  <h2>Internet &middot; last 24 h <span id="netLine" style="color:var(--dim);text-transform:none;letter-spacing:0"></span></h2>
+  <div class="panel" style="margin-bottom:18px"><canvas id="cNet24" width="1152" height="90" style="height:90px;cursor:crosshair" aria-label="Internet latency and failed checks, last 24 hours"></canvas>
+   <div class="hint" style="display:flex;justify-content:space-between;gap:8px"><span>-24 h</span><span id="netHover">bar height = latency, red = failed checks. Hover for details.</span><span>now</span></div>
+   <div id="netOut" class="hint"></div></div>
   <h2>People &amp; watched devices</h2>
   <div class="people" id="people"><div class="hint">No watched devices yet. Go to Devices and press WATCH on your phones.</div></div>
   <h2>Recent activity</h2>
@@ -2337,7 +2766,7 @@ const char index_html[] PROGMEM = R"rawliteral(
   <h2>LAN Device Inventory</h2>
   <div class="panel">
    First:<input id="dStart" value="1" style="width:55px"> Last:<input id="dEnd" value="254" style="width:55px">
-   <button class="act" onclick="devScan()">Scan Network</button><button class="act" onclick="devForget()">Forget All</button><a href="/download/devices.csv" target="_blank"><button class="act">Export CSV</button></a>
+   <button class="act" id="btnScan" onclick="devScan()">Scan Network</button><button class="act danger" onclick="devForget()">Forget All</button><a href="/download/devices.csv" target="_blank"><button class="act">Export CSV</button></a>
    <div class="hint">Last scanned: <span id="devUpdated">never</span> <span id="devStat"></span></div>
   </div>
   <div class="panel">
@@ -2347,23 +2776,25 @@ const char index_html[] PROGMEM = R"rawliteral(
    <div class="hint">Auto-fingerprint on scan: <button class="act sm" onclick="setProbe(1)">ON</button><button class="act sm" onclick="setProbe(0)">OFF</button> <span id="probeState"></span></div>
   </div>
   <div id="whoHome" class="hint"></div>
-  <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">Filter: <input id="devFilter" placeholder="ip / mac / name / vendor" style="width:220px" oninput="renderDev(lastDevices)">
-   <label class="hint"><input type="checkbox" id="hideOff" style="width:auto" onchange="renderDev(lastDevices)"> hide offline</label><span id="devSum" class="sum"></span></div>
-  <table id="devTbl"><thead><tr><th>Name</th><th>IP</th><th>MAC</th><th>Vendor</th><th>Status</th><th>Capabilities</th><th></th></tr></thead><tbody></tbody></table>
+  <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">Filter: <input id="devFilter" placeholder="search ip, mac, name..." title="Shortcut: /" style="width:240px" oninput="store('filter',this.value);renderDev(lastDevices)">
+   <label class="hint"><input type="checkbox" id="hideOff" style="width:auto" onchange="store('hideOff',this.checked?1:0);renderDev(lastDevices)"> hide offline</label>
+   <label class="hint"><input type="checkbox" id="onlyUnk" style="width:auto" onchange="renderDev(lastDevices)"> unknown only</label><span id="devSum" class="sum"></span></div>
+  <div class="bulk" id="bulk"><b id="bulkN">0</b> selected <button class="act sm" onclick="approveDevs(Array.from(sel),1)">Approve</button><button class="act sm" onclick="bulkWatch(1)">Watch</button><button class="act sm" onclick="bulkWatch(0)">Unwatch</button><button class="act sm danger" onclick="forgetDevs(Array.from(sel))">Forget</button><button class="act sm" onclick="selClear()">Clear selection</button></div>
+  <div class="tw"><table id="devTbl"><thead><tr><th><input type="checkbox" class="ck" id="selAll" title="Select all shown" onclick="selAllShown(this.checked)"></th><th class="sort" data-k="name" onclick="sortBy('name')">Name</th><th class="sort" data-k="ip" onclick="sortBy('ip')">IP</th><th class="sort" data-k="mac" onclick="sortBy('mac')">MAC</th><th class="sort" data-k="vendor" onclick="sortBy('vendor')">Vendor</th><th class="sort" data-k="status" onclick="sortBy('status')">Status</th><th>Capabilities</th><th></th></tr></thead><tbody></tbody></table></div>
  </section>
 
  <section class="tab" id="wifi">
   <h2>WiFi / Channel Analyzer</h2>
   <button class="act" onclick="wifiScan()">Scan Networks</button>
   <div id="chGraph"></div>
-  <table id="apTbl"><thead><tr><th>SSID</th><th>Ch</th><th>RSSI</th><th>Sec</th><th>Vendor</th><th>BSSID</th></tr></thead><tbody></tbody></table>
+  <div class="tw"><table id="apTbl"><thead><tr><th>SSID</th><th>Ch</th><th>RSSI</th><th>Sec</th><th>Vendor</th><th>BSSID</th></tr></thead><tbody></tbody></table></div>
   <h2 style="margin-top:24px">Wi-Fi Environment Log</h2>
   <div class="panel"><div class="hint">Listens to the air every <input id="envMin" value="10" style="width:45px"> min (0 = off) <button class="act sm" onclick="envSet()">Set</button>
    and remembers every network around you: new ones, ones that disappear, channel crowding per hour, and evil twins of your own network.
    2.4 GHz only (the ESP8266 can't hear 5 GHz).</div><div id="envBest" class="hint"></div></div>
   <h2>Channel crowding by hour of day</h2><div class="hint">Brighter = more networks on that channel at that hour (learned over time).</div><div id="envHeat"></div>
   <h2>Networks around you <span id="envCount" style="color:var(--dim)"></span></h2>
-  <table id="envTbl"><thead><tr><th>SSID</th><th>Ch</th><th>Signal</th><th>Sec</th><th>Vendor</th><th>First seen</th><th>Last seen</th><th></th></tr></thead><tbody></tbody></table>
+  <div class="tw"><table id="envTbl"><thead><tr><th>SSID</th><th>Ch</th><th>Signal</th><th>Sec</th><th>Vendor</th><th>First seen</th><th>Last seen</th><th></th></tr></thead><tbody></tbody></table></div>
  </section>
 
  <section class="tab" id="rogue">
@@ -2379,8 +2810,8 @@ const char index_html[] PROGMEM = R"rawliteral(
  <section class="tab" id="svc">
   <h2>Service / Uptime Monitor</h2>
   Host:<input id="sHost" placeholder="192.168.1.1" onkeydown="if(event.key==='Enter')svcAdd()"> Port:<input id="sPort" value="80" style="width:65px" onkeydown="if(event.key==='Enter')svcAdd()">
-  <button class="act" onclick="svcAdd()">Add</button><button class="act" onclick="svcClear()">Clear</button>
-  <table id="svcTbl"><thead><tr><th>Host</th><th>Port</th><th>Status</th><th>Latency</th></tr></thead><tbody></tbody></table>
+  <button class="act" onclick="svcAdd()">Add</button><button class="act danger" onclick="svcClear()">Clear all</button>
+  <div class="tw"><table id="svcTbl"><thead><tr><th>Host</th><th>Port</th><th>Status</th><th>Latency</th><th></th></tr></thead><tbody></tbody></table></div>
  </section>
 
  <section class="tab" id="hp">
@@ -2392,7 +2823,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 
  <section class="tab" id="events">
   <h2>Event Log</h2>
-  <button class="act" onclick="loadEvents()">Refresh</button><a href="/download/log" target="_blank"><button class="act">Download Log</button></a><button class="act" onclick="clearLog()">Clear</button>
+  <button class="act" onclick="loadEvents()">Refresh</button><a href="/download/log" target="_blank"><button class="act">Download Log</button></a><button class="act danger" onclick="clearLog()">Clear</button>
   <div class="log" id="evOut"></div>
  </section>
 
@@ -2418,7 +2849,11 @@ const char index_html[] PROGMEM = R"rawliteral(
   <div class="card" style="margin-bottom:12px"><div class="k">Telegram Alerts</div>
    <div class="hint">Bot token from @BotFather, chat id from @userinfobot. Saving sends a test message.</div>
    Token:<input id="tgTok" style="width:60%" placeholder="123456789:AAhd..."><br>
-   Chat ID:<input id="tgChat" style="width:30%" placeholder="87654321"><button class="act" onclick="tgSave()">Save &amp; Test</button></div>
+   Chat ID:<input id="tgChat" style="width:30%" placeholder="87654321"><button class="act" onclick="tgSave()">Save &amp; Test</button>
+   <div class="hint" style="margin-top:10px">Bot commands <b id="tgCmdState">--</b> <button class="act sm" onclick="tgCmd(1)">On</button><button class="act sm" onclick="tgCmd(0)">Off</button>
+    &middot; message your bot <kbd>/help</kbd>: /status, /who, /unknown, /approve, /scan, /net, /mute, /unmute. Only your chat id is obeyed.</div>
+   <div class="hint">Routine alerts <b id="muteState">--</b> <button class="act sm" onclick="mute(60)">Mute 1 h</button><button class="act sm" onclick="mute(480)">Mute 8 h</button><button class="act sm" onclick="mute(0)">Unmute</button>
+    &middot; ARP spoofing, evil twin and honeypot alerts always come through.</div></div>
   <div class="card"><div class="k">Device</div><br><button class="act" onclick="reboot()">Reboot</button><div class="hint">OTA: pick the "netmonitor" network port in Arduino IDE to update over WiFi.</div></div>
  </section>
  <div class="log" id="console"></div>
@@ -2426,9 +2861,53 @@ const char index_html[] PROGMEM = R"rawliteral(
 <div class="modal" id="bModal" onclick="if(event.target===this)this.classList.remove('show')"><div class="box">
  <h2 id="bTitle">Weekly pattern</h2><div id="bBody"></div>
  <button class="act" onclick="document.getElementById('bModal').classList.remove('show')">Close</button></div></div>
+<div id="toasts" aria-live="polite"></div>
+<div id="rowMenu" role="menu"></div>
 <script>
 let rssiHist=[];
-function log(m){let c=document.getElementById('console');c.innerHTML+='<span style="color:#466">['+new Date().toLocaleTimeString()+']</span> '+m+'<br>';c.scrollTop=c.scrollHeight;}
+function log(m,kind){let c=document.getElementById('console');c.innerHTML+='<span style="color:#466">['+new Date().toLocaleTimeString()+']</span> '+m+'<br>';c.scrollTop=c.scrollHeight;if(kind!=='quiet')toast(m.replace(/<[^>]*>/g,''),{err:kind==='err'});}
+function store(k,v){try{if(v===undefined)return localStorage.getItem('nm.'+k);localStorage.setItem('nm.'+k,v);}catch(e){return null;}}
+function postJ(u,data){return fetch(u,{method:'POST',headers:{'X-NM':'1'},body:new URLSearchParams(data),keepalive:true}).then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.json();});}
+function toast(m,o){o=o||{};let w=document.getElementById('toasts'),t=document.createElement('div');t.className='toast'+(o.err?' err':'');
+ let sp=document.createElement('span');sp.className='msg';sp.textContent=m;t.appendChild(sp);let close=()=>{if(t.parentNode)t.remove();};
+ if(o.undo){let b=document.createElement('button');b.className='act sm';b.textContent='Undo';b.onclick=()=>{o.undo();close();};t.appendChild(b);}
+ let x=document.createElement('button');x.className='x';x.title='Dismiss';x.innerHTML='&times;';x.onclick=close;t.appendChild(x);
+ w.appendChild(t);while(w.children.length>4)w.firstChild.remove();setTimeout(close,o.ms||(o.undo?6000:3500));return t;}
+// Deletes wait 6 s so they can be undone; anything still pending is sent when the page closes.
+let pending=[];
+function later(msg,apply,undo){let p={done:false},tm;p.run=()=>{if(p.done)return;p.done=true;clearTimeout(tm);pending=pending.filter(x=>x!==p);apply();};pending.push(p);tm=setTimeout(p.run,6000);
+ toast(msg,{ms:6000,undo:()=>{if(p.done)return;p.done=true;clearTimeout(tm);pending=pending.filter(x=>x!==p);undo();toast('Restored');}});}
+window.addEventListener('pagehide',()=>pending.slice().forEach(p=>p.run()));
+function copy(t){let ok=()=>toast('Copied '+t);let fb=()=>{let a=document.createElement('textarea');a.value=t;a.style.position='fixed';a.style.opacity='0';document.body.appendChild(a);a.select();try{document.execCommand('copy');ok();}catch(e){toast('Copy failed',{err:1});}a.remove();};
+ if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(t).then(ok,fb);else fb();}
+const THEMES=['dark','light','auto'];
+function applyTheme(t){setTimeout(()=>netDraw(),0);let eff=t==='auto'?(window.matchMedia&&matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):t;document.documentElement.setAttribute('data-theme',eff);let b=document.getElementById('thBtn');if(b)b.textContent=(eff==='light'?'\u2600 ':'\u263E ')+t;}
+function cycleTheme(){let t=THEMES[(THEMES.indexOf(store('theme')||'dark')+1)%THEMES.length];store('theme',t);applyTheme(t);toast('Theme: '+t);}
+applyTheme(store('theme')||'dark');
+if(window.matchMedia)matchMedia('(prefers-color-scheme: light)').addEventListener('change',()=>applyTheme(store('theme')||'dark'));
+function fgCol(){return getComputedStyle(document.documentElement).getPropertyValue('--fg').trim()||'#00ff9c';}
+// Row action menu (one floating menu so it is never clipped by a scrolling table)
+function closeMenu(){let m=document.getElementById('rowMenu');m.classList.remove('show');m.innerHTML='';}
+function openMenu(ev,items){ev.stopPropagation();let m=document.getElementById('rowMenu');if(m.classList.contains('show')&&m.dataset.for===ev.currentTarget.dataset.id){closeMenu();return;}
+ m.innerHTML='';m.dataset.for=ev.currentTarget.dataset.id||'';items.forEach(it=>{if(it==='-'){m.appendChild(document.createElement('hr'));return;}let b=document.createElement('button');b.textContent=it[0];if(it[2])b.className='danger';b.setAttribute('role','menuitem');b.onclick=()=>{closeMenu();it[1]();};m.appendChild(b);});
+ m.classList.add('show');let r=ev.currentTarget.getBoundingClientRect(),mw=m.offsetWidth,mh=m.offsetHeight;
+ m.style.left=Math.max(8,Math.min(r.right-mw,innerWidth-mw-8))+'px';m.style.top=(r.bottom+mh+8>innerHeight?Math.max(8,r.top-mh-4):r.bottom+4)+'px';m.firstChild.focus();}
+document.addEventListener('click',e=>{if(!e.target.closest('#rowMenu'))closeMenu();});
+window.addEventListener('scroll',closeMenu,true);window.addEventListener('resize',closeMenu);
+// Keyboard shortcuts
+const TABS=['dash','dev','wifi','rogue','svc','hp','events','sys'];
+function showHelp(){document.getElementById('bTitle').textContent='Keyboard shortcuts';
+ let k=[['1 - 8','Switch tab'],['/','Search devices'],['R','Refresh this tab'],['T','Theme: dark / light / auto'],['Esc','Close menu or dialog'],['?','This help']];
+ document.getElementById('bBody').innerHTML='<table>'+k.map(x=>'<tr><td style="width:90px"><kbd>'+x[0]+'</kbd></td><td>'+x[1]+'</td></tr>').join('')+'</table><div class="hint">Tip: tick devices to watch, unwatch or forget several at once. Click an IP or MAC to copy it.</div>';
+ document.getElementById('bModal').classList.add('show');}
+function refreshTab(){if(curTab==='dash')netLoad();if(curTab==='dev')devList();else if(curTab==='wifi')envLoad();else if(curTab==='events')loadEvents();else if(curTab==='svc')svcList();else{refresh();feed();}toast('Refreshed');}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeMenu();document.querySelectorAll('.modal.show').forEach(m=>m.classList.remove('show'));return;}
+ let t=e.target;if(e.ctrlKey||e.metaKey||e.altKey||(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable)))return;
+ if(e.key>='1'&&e.key<='8'){e.preventDefault();tab(TABS[+e.key-1]);}
+ else if(e.key==='/'){e.preventDefault();tab('dev');setTimeout(()=>{let f=document.getElementById('devFilter');f.focus();f.select();},0);}
+ else if(e.key==='r'||e.key==='R'){e.preventDefault();refreshTab();}
+ else if(e.key==='t'||e.key==='T'){e.preventDefault();cycleTheme();}
+ else if(e.key==='?'){e.preventDefault();showHelp();}});
 let curTab='dash';
 function showTab(id){let el=document.getElementById(id);if(!el)return;curTab=id;document.querySelectorAll('.tab').forEach(t=>t.classList.remove('show'));el.classList.add('show');document.querySelectorAll('nav button').forEach(x=>x.classList.remove('active'));let btn=document.querySelector('nav button[data-tab="'+id+'"]');if(btn)btn.classList.add('active');if(id==='events')loadEvents();if(id==='dev')devList();if(id==='wifi')envLoad();}
 function tab(id,b){if(location.hash!=='#'+id)location.hash=id;else showTab(id);}
@@ -2437,6 +2916,23 @@ function getJ(u){return fetch(u).then(r=>r.json());}
 function seen(ts){if(!ts||ts<100000)return '-';let d=new Date(ts*1000);return d.toLocaleTimeString();}
 function spark(cid,arr,col){let c=document.getElementById(cid);if(!c)return;let x=c.getContext('2d'),w=c.width,h=c.height;x.clearRect(0,0,w,h);if(arr.length<2)return;let mx=Math.max.apply(null,arr),mn=Math.min.apply(null,arr);if(mx===mn){mx++;mn--;}x.strokeStyle=col;x.lineWidth=2;x.shadowColor=col;x.shadowBlur=6;x.beginPath();arr.forEach((v,i)=>{let px=i/(arr.length-1)*w,py=h-((v-mn)/(mx-mn))*(h-6)-3;i?x.lineTo(px,py):x.moveTo(px,py);});x.stroke();}
 
+let lastNet=null;
+function fmtDur(s){if(s<60)return s+' s';if(s<3600)return Math.round(s/60)+' min';return Math.floor(s/3600)+' h '+Math.round(s%3600/60)+' min';}
+function netLoad(){return getJ('/api/net').then(n=>{lastNet=n;netDraw();}).catch(()=>{});}
+function netDraw(){let n=lastNet,c=document.getElementById('cNet24');if(!n||!c)return;let x=c.getContext('2d'),w=c.width,h=c.height,cs=getComputedStyle(document.documentElement);
+ let fg=cs.getPropertyValue('--fg').trim()||'#00ff9c',warn=cs.getPropertyValue('--warn').trim()||'#ff4d4d',bw=w/n.b.length;x.clearRect(0,0,w,h);
+ let oks=n.b.filter(b=>b[1]).map(b=>b[0]).sort((a,b)=>a-b),mx=Math.max(40,(oks.length?oks[Math.floor(oks.length*.95)]:0)*1.25);   // scale to the 95th percentile so one spike doesn't flatten the rest
+ n.b.forEach((b,i)=>{let ms=b[0],ok=b[1],cnt=b[2],X=i*bw;if(!cnt)return;
+  if(ok){let bh=Math.max(2,Math.min(1,ms/mx)*(h-4));x.globalAlpha=.85;x.fillStyle=fg;x.fillRect(X,h-bh,Math.max(1,bw-.5),bh);}
+  if(ok<cnt){x.globalAlpha=.35+.65*(cnt-ok)/cnt;x.fillStyle=warn;x.fillRect(X,0,Math.max(1,bw-.5),h*(cnt-ok)/cnt);}});
+ x.globalAlpha=1;
+ document.getElementById('netLine').textContent=n.line?'\u00b7 '+n.line:'';
+ let ds=document.getElementById('dNetSub');if(ds)ds.textContent=(n.last>=0?n.last+' ms':'-')+(n.up>=0?' \u00b7 '+(n.up/10).toFixed(1)+'% up in 24 h':' \u00b7 checked every 30 s');
+ let o=n.out.map(a=>new Date(a[0]*1000).toLocaleString([],{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})+' ('+fmtDur(a[1])+')');
+ document.getElementById('netOut').innerHTML=(n.downSince?'<span class="down">DOWN since '+new Date(n.downSince*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+'</span> &middot; ':'')+(o.length?'Recent outages: '+o.join(' &middot; '):'No outages recorded.');}
+function netHover(e){let n=lastNet,c=e.currentTarget;if(!n)return;let i=Math.min(n.b.length-1,Math.max(0,Math.floor(e.offsetX/c.clientWidth*n.b.length))),b=n.b[i];
+ let t=new Date((n.p-(n.b.length-1)+i)*n.len*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
+ document.getElementById('netHover').textContent=t+' \u00b7 '+(b[2]?((b[1]?b[0]+' ms avg':'no answer')+' \u00b7 '+(b[2]-b[1])+' of '+b[2]+' checks failed'):'no data');}
 function refresh(){getJ('/api/status?v='+curTab).then(d=>{
  document.getElementById('pillIp').textContent=d.ip;document.getElementById('pillClk').textContent=d.time;
  document.getElementById('dSsid').textContent=d.ssid;document.getElementById('dIp').textContent=d.ip;
@@ -2444,6 +2940,9 @@ function refresh(){getJ('/api/status?v='+curTab).then(d=>{
  document.getElementById('dGw').textContent=d.gw;document.getElementById('dMask').textContent=d.mask;document.getElementById('dDns').textContent=d.dns;document.getElementById('dBssid').textContent=d.bssid;document.getElementById('dMac').textContent=d.mac;
  document.getElementById('dDev').textContent=d.devOnline+' / '+d.devCount;document.getElementById('dDevSub').textContent=(d.devIdle?d.devIdle+' idle \u00b7 ':'')+(d.devCount-d.devOnline-(d.devIdle||0))+' offline'+(d.autoMin>0?' \u00b7 auto-scan every '+d.autoMin+' min':' \u00b7 auto-scan OFF');
  document.getElementById('dUp').textContent=d.uptime;
+ let mu=d.muteUntil||0,muted=mu*1000>Date.now(),pm=document.getElementById('pillMute');pm.style.display=muted?'':'none';if(muted)pm.title='Until '+new Date(mu*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+'. Click to unmute.';
+ document.getElementById('muteState').textContent=muted?('muted until '+new Date(mu*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})):'on';document.getElementById('tgCmdState').textContent=d.tgCmd?'ON':'OFF';
+ let un=d.devUnknown||0;document.getElementById('dUnk').textContent=un;document.getElementById('dUnkSub').textContent=un?'not approved yet - click to review':'every device is approved';document.getElementById('cUnk').className='card'+(un?' warn':'');
  let ca=document.getElementById('cAlert'),al=d.arpAlert?('ARP: '+d.arpMsg):(d.alarm?d.lastAlert:'');document.getElementById('dAlert').textContent=al?'ALERT':'none';document.getElementById('dAlertSub').textContent=al||'ARP / rogue AP / honeypot';ca.className='card'+(al?' bad':'');document.getElementById('dHeap').textContent=(d.heap/1024).toFixed(1)+' KB';
  document.getElementById('dHp').textContent=d.hpHits;
  document.getElementById('dSvc').textContent=d.svcUp+'/'+d.svcTotal;
@@ -2459,11 +2958,12 @@ function refresh(){getJ('/api/status?v='+curTab).then(d=>{
  let ms=document.getElementById('mqttState');if(ms)ms.textContent=d.mqttEn?(d.mqttOn?'(connected)':'(enabled, connecting...)'):'(off)';
  let rl=document.getElementById('rlinkState');if(rl)rl.textContent=d.rLink?'(on)':'(off)';
  let b=document.getElementById('banner');if(d.alarm){b.style.display='block';b.textContent='\u26A0 '+d.lastAlert;}else b.style.display='none';
- rssiHist.push(d.rssi);if(rssiHist.length>60)rssiHist.shift();spark('cRssi',rssiHist,'#00ff9c');
+ rssiHist.push(d.rssi);if(rssiHist.length>60)rssiHist.shift();spark('cRssi',rssiHist,fgCol());document.title=(d.alarm||d.arpAlert?'\u26A0 ':'')+'NetMonitor PRO';
 
 }).catch(()=>{});}
 
-function devScan(){let s=document.getElementById('dStart').value,e=document.getElementById('dEnd').value;document.getElementById('devStat').textContent='Scanning .'+s+'-.'+e+' (ARP sweep)...';log('Device scan...');getJ('/api/devscan?start='+s+'&end='+e).then(d=>{document.getElementById('devStat').textContent=' \u00b7 found '+d.devices.length+' device(s), resolving names...';renderDev(d.devices);presHdr(d);log('Scan done: '+d.devices.length+' devices. Resolving names...');let n=0;let t=setInterval(()=>{devList();if(++n>=15)clearInterval(t);},4000);});}
+function busy(id,on,txt){let b=document.getElementById(id);if(!b)return;if(on){b.dataset.t=b.textContent;b.textContent=txt;b.disabled=true;b.style.opacity=.6;}else{b.textContent=b.dataset.t||b.textContent;b.disabled=false;b.style.opacity='';}}
+function devScan(){let s=document.getElementById('dStart').value,e=document.getElementById('dEnd').value;document.getElementById('devStat').textContent='Scanning .'+s+'-.'+e+' (ARP sweep)...';log('Device scan...','quiet');busy('btnScan',1,'Scanning...');getJ('/api/devscan?start='+s+'&end='+e).finally(()=>busy('btnScan',0)).then(d=>{document.getElementById('devStat').textContent=' \u00b7 found '+d.devices.length+' device(s), resolving names...';renderDev(d.devices);presHdr(d);log('Scan done: '+d.devices.length+' devices. Resolving names...');let n=0;let t=setInterval(()=>{devList();if(++n>=15)clearInterval(t);},4000);});}
 function devList(){return getJ('/api/devlist').then(d=>{renderDev(d.devices);presHdr(d);people(d.devices);return d;});}
 function esc(t){return String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]);}
 function nmOf(x){return x.name||x.host||x.ip;}
@@ -2476,7 +2976,7 @@ function feed(){getJ('/api/events').then(d=>{let el=document.getElementById('fee
  el.innerHTML=d.events.slice(0,12).map(e=>{let p=e.split('|');return '<div><span class="t">'+esc(p[0])+'</span><span class="tag '+esc(p[1]||'')+'">'+esc(p[1]||'')+'</span>'+esc(p.slice(2).join('|'))+'</div>';}).join('');});}
 function behav(mac){getJ('/api/behav?mac='+encodeURIComponent(mac)).then(b=>{let d=lastDevices.find(x=>x.mac===mac)||{mac:mac,ip:''};
  document.getElementById('bTitle').textContent='Weekly pattern: '+nmOf(d);
- let days=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],order=[1,2,3,4,5,6,0],col=['#0a1a14','rgba(0,255,156,.22)','rgba(0,255,156,.5)','rgba(0,255,156,.9)'];
+ let days=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],order=[1,2,3,4,5,6,0],col=['var(--cell)','rgba(0,255,156,.22)','rgba(0,255,156,.5)','rgba(0,255,156,.9)'];
  let h='<div class="hint">'+(b.learn>0?('Still learning: '+b.learn+' day(s) to go. Unusual-activity alerts start after 7 days.'):('Learned. Brighter = more reliably online in that hour. Coming online in a dark area, or an always-on device going offline, is flagged.'+(b.aon>=150?' This device counts as <b>always on</b>.':'')))+'</div>';
  h+='<div class="heat" style="grid-template-columns:34px repeat(24,1fr)"><div></div>';for(let i=0;i<24;i++)h+='<div style="text-align:center">'+(i%3?'':i)+'</div>';
  order.forEach(dw=>{h+='<div>'+days[dw]+'</div>';for(let hr=0;hr<24;hr++){let sl=dw*24+hr,v=0;if(b.v){let by=parseInt(b.v.substr((sl>>2)*2,2),16);v=(by>>((sl&3)*2))&3;}
@@ -2486,20 +2986,24 @@ function behav(mac){getJ('/api/behav?mac='+encodeURIComponent(mac)).then(b=>{let
  document.getElementById('bBody').innerHTML=h;document.getElementById('bModal').classList.add('show');});}
 function envSet(){let m=document.getElementById('envMin').value;getJ('/api/envset?min='+m).then(()=>{log('Wi-Fi log: every '+m+' min');setTimeout(envLoad,6000);});}
 function trustAp(b,on){getJ('/api/wifitrust?bssid='+encodeURIComponent(b)+'&on='+on).then(()=>{log((on?'Trusted ':'Untrusted ')+b);envLoad();});}
-function envLoad(){getJ('/api/wifienv').then(e=>{let mx=1;e.heat.forEach(r=>r.forEach(v=>{if(v>mx)mx=v;}));
+let lastEnv=null,apHidden=new Set();
+function envForget(b){apHidden.add(b);envRender();let unhide=()=>{apHidden.delete(b);envRender();};
+ later('Forgot network '+b,()=>postJ('/api/wifi/delete',{bssids:b}).then(()=>envLoad()).then(()=>apHidden.delete(b)).catch(()=>{unhide();log('Forget failed','err');}),unhide);}
+function envLoad(){return getJ('/api/wifienv').then(e=>{lastEnv=e;envRender();});}
+function envRender(){let e=lastEnv;if(!e)return;{let mx=1;e.heat.forEach(r=>r.forEach(v=>{if(v>mx)mx=v;}));
  let h='<div class="heat" style="grid-template-columns:40px repeat(24,1fr)"><div></div>';for(let i=0;i<24;i++)h+='<div style="text-align:center">'+(i%3?'':i)+'</div>';
- for(let c=0;c<13;c++){h+='<div'+(c+1===e.cur?' style="color:var(--amber)"':'')+'>ch '+(c+1)+'</div>';for(let hr=0;hr<24;hr++){let v=e.heat[hr][c];h+='<div style="background:'+(v?'rgba(0,255,156,'+(0.12+0.85*v/mx).toFixed(2)+')':'#0a1a14')+'" title="ch '+(c+1)+' @ '+hr+':00 ~'+(v/4).toFixed(1)+' networks"></div>';}}
+ for(let c=0;c<13;c++){h+='<div'+(c+1===e.cur?' style="color:var(--amber)"':'')+'>ch '+(c+1)+'</div>';for(let hr=0;hr<24;hr++){let v=e.heat[hr][c];h+='<div style="background:'+(v?'rgba(0,255,156,'+(0.12+0.85*v/mx).toFixed(2)+')':'var(--cell)')+'" title="ch '+(c+1)+' @ '+hr+':00 ~'+(v/4).toFixed(1)+' networks"></div>';}}
  document.getElementById('envHeat').innerHTML=h+'</div>';
  document.getElementById('envBest').innerHTML=e.best?('Quietest of 1/6/11 over the whole day: <b class="ok">channel '+e.best+'</b> &middot; you are on channel '+e.cur+(e.best!==e.cur?' (consider switching the 2.4 GHz band in your router)':' (good choice)')):'Collecting data...';
- let now=Math.floor(Date.now()/1000),rows=e.aps.slice().sort((a,b)=>(b.twin-a.twin)||(b.home-a.home)||(b.rssi-a.rssi));document.getElementById('envCount').textContent='('+rows.length+')';
+ let now=Math.floor(Date.now()/1000),rows=e.aps.filter(a=>!apHidden.has(a.b)).sort((a,b)=>(b.twin-a.twin)||(b.home-a.home)||(b.rssi-a.rssi));document.getElementById('envCount').textContent='('+rows.length+')';
  document.querySelector('#envTbl tbody').innerHTML=rows.map(a=>{let fresh=a.first>100000&&now-a.first<86400,stale=a.last>100000&&now-a.last>3600;
   let st=a.home?'<span class="badge">YOURS</span>':(a.twin?(a.trusted?'<span class="badge">trusted</span> <button class="act sm" onclick="trustAp(\''+a.b+'\',0)">Untrust</button>':'<span class="badge bad">EVIL TWIN?</span> <button class="act sm" onclick="trustAp(\''+a.b+'\',1)">Trust</button>'):(fresh?'<span class="badge warn">NEW</span>':''));
-  return '<tr class="'+(a.twin&&!a.trusted?'flag':'')+(stale?' off':'')+'"><td>'+(a.ssid?esc(a.ssid):'<i class="dim">(hidden)</i>')+'</td><td>'+a.ch+'</td><td>'+(a.rssi?a.rssi+' dBm':'-')+'</td><td>'+a.enc+'</td><td>'+esc(a.vendor)+'</td><td>'+(a.first>100000?new Date(a.first*1000).toLocaleString():'-')+'</td><td>'+agoStr(a.last)+'</td><td style="white-space:nowrap">'+st+'</td></tr>';}).join('');});}
+  return '<tr class="'+(a.twin&&!a.trusted?'flag':'')+(stale?' off':'')+'"><td>'+(a.ssid?esc(a.ssid):'<i class="dim">(hidden)</i>')+'</td><td>'+a.ch+'</td><td>'+(a.rssi?a.rssi+' dBm':'-')+'</td><td>'+a.enc+'</td><td>'+esc(a.vendor)+'</td><td>'+(a.first>100000?new Date(a.first*1000).toLocaleString():'-')+'</td><td>'+agoStr(a.last)+'</td><td style="white-space:nowrap">'+st+(a.home?'':' <button class="act sm danger" title="Remove from the log (it comes back as NEW if it is still around)" onclick="envForget(\''+a.b+'\')">Forget</button>')+'</td></tr>';}).join('')||'<tr><td colspan="8" class="hint" style="padding:14px 7px">Nothing logged yet. Set a scan interval above.</td></tr>';}}
 function sumSet(on){let h=document.getElementById('sumHour').value;getJ('/api/sumset?on='+on+'&hour='+h).then(()=>{log('Daily summary '+(on?'ON at '+h+':00':'OFF'));document.getElementById('sumState').textContent=on?('(on, '+h+':00)'):'(off)';});}
 function sumPrev(){getJ('/api/sumnow').then(d=>{let o=document.getElementById('sumOut');o.style.display='block';o.textContent=d.text;});}
 function sumSend(){if(!confirm('Send the summary now? This starts a new 24 h period.'))return;getJ('/api/sumnow?send=1').then(d=>log(d.ok?'Summary sent to Telegram.':'Summary send failed (will retry in 5 min).'));}
 let dashTick=0;
-setInterval(()=>{if(curTab!=='dash')return;if(dashTick%2===0)devList();if(dashTick%4===0)feed();dashTick++;},2500);
+setInterval(()=>{if(curTab!=='dash')return;if(dashTick%2===0)devList();if(dashTick%4===0)feed();if(dashTick%12===0)netLoad();dashTick++;},2500);
 let awaySet=false;
 function presHdr(d){let w=d.devices.filter(x=>x.watch);let nm=x=>x.name||x.host||x.ip;
  let el=document.getElementById('whoHome');el.innerHTML=w.length?('<span class="up">Home:</span> '+(w.filter(x=>x.online||x.idle).map(nm).join(', ')||'nobody')+' &nbsp; <span class="down">Away:</span> '+(w.filter(x=>!x.online&&!x.idle).map(nm).join(', ')||'nobody')):'';
@@ -2514,14 +3018,42 @@ function agoStr(ts){if(!ts||ts<100000)return '-';let s=Math.floor(Date.now()/100
 function presence(ts){if(!ts||ts<100000)return '<span class="dim">-</span>';let s=Math.floor(Date.now()/1000)-ts;return (s<600?'<span class="up">\u25CF online</span>':'<span class="down">\u25CB</span>')+' <span class="dim">'+agoStr(ts)+'</span>';}
 function capChips(s,ports){if(!s&&!ports)return '';let h=s?s.split(',').map(c=>'<span class="cap">'+c+'</span>').join(''):'';if(ports)h+='<div class="hint">ports: '+ports+'</div>';return h;}
 function ipNum(ip){return ip.split('.').reduce((a,b)=>a*256+(+b),0);}
-function renderDev(ds){lastDevices=ds;let f=(document.getElementById('devFilter').value||'').toLowerCase(),hide=document.getElementById('hideOff').checked;let tb=document.querySelector('#devTbl tbody');let on=ds.filter(d=>d.online).length,idl=ds.filter(d=>d.idle).length;document.getElementById('devSum').innerHTML='<span class="up">'+on+' online</span> &middot; <span class="new">'+idl+' idle</span> &middot; <span class="down">'+(ds.length-on-idl)+' offline</span> &middot; '+ds.filter(d=>d.watch).length+' watched';
- let rows=ds.slice().sort((a,b)=>(b.watch-a.watch)||((b.online*2+b.idle)-(a.online*2+a.idle))||(ipNum(a.ip)-ipNum(b.ip)));let h='';
- rows.forEach(d=>{let shown=d.name||d.host||'';let hay=(d.ip+' '+d.mac+' '+shown+' '+d.vendor).toLowerCase();if(f&&hay.indexOf(f)<0)return;if(hide&&!d.online&&!d.idle)return;
- let fresh=d.isNew&&d.first>100000&&(Math.floor(Date.now()/1000)-d.first<300);
- let nm=(d.watch?'<span class="up">&#9733;</span> ':'')+'<a class="nm" onclick="behav(\''+d.mac+'\')">'+(d.name?esc(d.name):(d.host?('<span class="ok">'+esc(d.host)+'</span>'):'<span class="dim">(unnamed)</span>'))+'</a>'+(d.unusual?'<span class="badge warn">UNUSUAL</span>':(d.learn>0?'<span class="badge lrn">learning '+d.learn+'d</span>':''));
+let sel=new Set(),hidden=new Set(),shownMacs=[],editing=null,sortKey=store('sort')||'',sortDir=+(store('sortDir')||1);
+const SORTS={name:d=>(d.name||d.host||'\uffff').toLowerCase(),ip:d=>ipNum(d.ip),mac:d=>d.mac,vendor:d=>(d.vendor||'').toLowerCase(),status:d=>-(d.online*2+d.idle)};
+function sortBy(k){if(sortKey===k){if(sortDir===1)sortDir=-1;else{sortKey='';sortDir=1;}}else{sortKey=k;sortDir=1;}store('sort',sortKey);store('sortDir',sortDir);renderDev(lastDevices);}
+function devByMac(m){return lastDevices.find(x=>x.mac===m)||{mac:m,ip:m};}
+function tog(m,on){if(on)sel.add(m);else sel.delete(m);renderDev(lastDevices);}
+function selAllShown(on){shownMacs.forEach(m=>on?sel.add(m):sel.delete(m));renderDev(lastDevices);}
+function selClear(){sel.clear();renderDev(lastDevices);}
+function bulkWatch(on){let macs=Array.from(sel);if(!macs.length)return;Promise.all(macs.map(m=>getJ('/api/devwatch?mac='+encodeURIComponent(m)+'&on='+on))).then(()=>{log((on?'Watching ':'Stopped watching ')+macs.length+' device(s)');sel.clear();devList();}).catch(()=>log('Watch update failed','err'));}
+function forgetDevs(macs){if(!macs.length)return;macs.forEach(m=>{hidden.add(m);sel.delete(m);});renderDev(lastDevices);
+ let label=macs.length===1?nmOf(devByMac(macs[0])):macs.length+' devices',unhide=()=>{macs.forEach(m=>hidden.delete(m));renderDev(lastDevices);};
+ later('Forgot '+label,()=>postJ('/api/dev/delete',{macs:macs.join(',')}).then(r=>{log('Forgot '+r.removed+' device(s)','quiet');return devList();}).then(()=>macs.forEach(m=>hidden.delete(m))).catch(()=>{unhide();log('Forget failed','err');}),unhide);}
+function approveDevs(macs,on){if(!macs.length)return;postJ('/api/dev/approve',{macs:macs.join(','),on:on}).then(r=>{log(on?('Approved '+(macs.length===1?nmOf(devByMac(macs[0])):macs.length+' devices')):'Marked as unknown');sel.clear();devList();refresh();}).catch(()=>log('Approve failed','err'));}
+function showUnknown(){tab('dev');let c=document.getElementById('onlyUnk');c.checked=true;document.getElementById('hideOff').checked=false;renderDev(lastDevices);}
+function devMenu(ev,mac){let d=devByMac(mac);openMenu(ev,[d.known?['Mark as unknown',()=>approveDevs([mac],0)]:['Approve device',()=>approveDevs([mac],1)],'-',['Probe ports',()=>probe(d.ip)],['Rename',()=>rename(mac)],['Wake (WoL)',()=>wol(mac)],['Weekly pattern',()=>behav(mac)],'-',['Copy IP',()=>copy(d.ip)],['Copy MAC',()=>copy(mac)],'-',['Forget device',()=>forgetDevs([mac]),1]]);}
+function renderDev(ds){lastDevices=ds;let re=document.getElementById('ren');if(editing&&re&&document.activeElement===re)return;   // don't wipe an open rename box
+ let f=(document.getElementById('devFilter').value||'').toLowerCase(),hide=document.getElementById('hideOff').checked,onlyUnk=document.getElementById('onlyUnk').checked;let tb=document.querySelector('#devTbl tbody');
+ ds=ds.filter(d=>!hidden.has(d.mac));let known=new Set(ds.map(d=>d.mac));sel.forEach(m=>{if(!known.has(m))sel.delete(m);});
+ let on=ds.filter(d=>d.online).length,idl=ds.filter(d=>d.idle).length;document.getElementById('devSum').innerHTML='<span class="up">'+on+' online</span> &middot; <span class="new">'+idl+' idle</span> &middot; <span class="down">'+(ds.length-on-idl)+' offline</span> &middot; '+ds.filter(d=>d.watch).length+' watched'+(ds.some(d=>!d.known)?' &middot; <span class="down">'+ds.filter(d=>!d.known).length+' unknown</span>':'');
+ let cmp=sortKey?((a,b)=>{let x=SORTS[sortKey](a),y=SORTS[sortKey](b);return (x<y?-1:x>y?1:0)*sortDir||(ipNum(a.ip)-ipNum(b.ip));}):((a,b)=>(b.watch-a.watch)||((b.online*2+b.idle)-(a.online*2+a.idle))||(ipNum(a.ip)-ipNum(b.ip)));
+ let rows=ds.slice().sort(cmp);let h='';shownMacs=[];
+ rows.forEach(d=>{let shown=d.name||d.host||'';let hay=(d.ip+' '+d.mac+' '+shown+' '+d.vendor).toLowerCase();if(f&&hay.indexOf(f)<0)return;if(hide&&!d.online&&!d.idle)return;if(onlyUnk&&d.known)return;shownMacs.push(d.mac);
+ let fresh=d.isNew&&d.first>100000&&(Math.floor(Date.now()/1000)-d.first<300),isSel=sel.has(d.mac);
+ let nm=editing===d.mac?'<input id="ren" class="inl" maxlength="40" value="'+esc(d.name||'')+'" placeholder="'+esc(d.host||'name')+'" onkeydown="if(event.key===\'Enter\'){event.preventDefault();renSave();}else if(event.key===\'Escape\'){event.stopPropagation();renCancel();}" onblur="renSave()">'
+  :(d.watch?'<span class="up">&#9733;</span> ':'')+'<a class="nm" onclick="behav(\''+d.mac+'\')" title="Weekly pattern">'+(d.name?esc(d.name):(d.host?('<span class="ok">'+esc(d.host)+'</span>'):'<span class="dim">(unnamed)</span>'))+'</a>'+(d.known?'':'<span class="badge bad" title="Not approved yet. Approve it from the row menu if it is yours.">UNKNOWN</span>')+(d.unusual?'<span class="badge warn">UNUSUAL</span>':(d.learn>0?'<span class="badge lrn">learning '+d.learn+'d</span>':''));
  let st=d.online?('<span class="dot on"></span><span class="up">online</span> <span class="dim">'+agoStr(d.last)+'</span>'):d.idle?('<span class="dot idle"></span><span class="new">idle</span> <span class="dim">seen '+agoStr(d.last)+'</span>'):('<span class="dot off"></span><span class="down">'+(d.watch?'away':'offline')+'</span> <span class="dim">'+agoStr(d.last)+'</span>');
- h+='<tr class="'+(fresh?'new':'')+(d.online||d.idle?'':' off')+'"><td>'+nm+'</td><td>'+d.ip+'</td><td>'+d.mac+'</td><td>'+esc(d.vendor)+(fresh?' <b>NEW</b>':'')+'</td><td style="white-space:nowrap">'+st+'</td><td id="cap_'+d.ip.replace(/\./g,'_')+'">'+capChips(d.caps,d.ports)+'</td><td style="white-space:nowrap"><button class="act sm" onclick="probe(\''+d.ip+'\')">Probe</button> <button class="act sm" onclick="rename(\''+d.mac+'\')">Rename</button> <button class="act sm" onclick="wol(\''+d.mac+'\')">Wake</button> <button class="act sm" onclick="watch(\''+d.mac+'\','+(d.watch?0:1)+')">'+(d.watch?'Unwatch':'Watch')+'</button></td></tr>';});tb.innerHTML=h;}
-function rename(mac){let n=prompt('Name for '+mac+':');if(n===null)return;getJ('/api/devname?mac='+encodeURIComponent(mac)+'&name='+encodeURIComponent(n)).then(()=>{log('Renamed '+mac);devList();});}
+ h+='<tr class="'+(fresh?'new':'')+(d.online||d.idle?'':' off')+(isSel?' sel':'')+'"><td><input type="checkbox" class="ck" aria-label="Select" '+(isSel?'checked ':'')+'onclick="tog(\''+d.mac+'\',this.checked)"></td><td>'+nm+'</td><td class="copy" title="Click to copy" onclick="copy(\''+d.ip+'\')">'+d.ip+'</td><td class="copy" title="Click to copy" onclick="copy(\''+d.mac+'\')">'+d.mac+'</td><td>'+esc(d.vendor)+(fresh?' <b>NEW</b>':'')+'</td><td style="white-space:nowrap">'+st+'</td><td id="cap_'+d.ip.replace(/\./g,'_')+'">'+capChips(d.caps,d.ports)+'</td><td style="white-space:nowrap"><button class="act sm" onclick="watch(\''+d.mac+'\','+(d.watch?0:1)+')">'+(d.watch?'Unwatch':'Watch')+'</button> <button class="act sm" data-id="'+d.mac+'" title="More actions" aria-haspopup="menu" onclick="devMenu(event,\''+d.mac+'\')">&middot;&middot;&middot;</button></td></tr>';});
+ if(!h)h='<tr><td colspan="8" class="hint" style="padding:14px 7px">'+(ds.length?(onlyUnk&&!ds.some(d=>!d.known)?'Every device is approved. Nothing unknown on your network.':'No devices match the filter.'):'No devices yet. Press <b>Scan Network</b> to find everything on your LAN.')+'</td></tr>';
+ tb.innerHTML=h;
+ document.querySelectorAll('#devTbl th.sort').forEach(th=>{let a=th.querySelector('.arr');if(a)a.remove();if(th.dataset.k===sortKey){let s=document.createElement('span');s.className='arr';s.textContent=sortDir===1?'\u25B2':'\u25BC';th.appendChild(s);}});
+ let sa=document.getElementById('selAll'),nSel=shownMacs.filter(m=>sel.has(m)).length;sa.checked=nSel>0&&nSel===shownMacs.length;sa.indeterminate=nSel>0&&nSel<shownMacs.length;
+ document.getElementById('bulkN').textContent=sel.size;document.getElementById('bulk').classList.toggle('show',sel.size>0);}
+function rename(mac){editing=mac;let re=document.getElementById('ren');if(re)re.blur();renderDev(lastDevices);let i=document.getElementById('ren');if(i){i.focus();i.select();}}
+function renSave(){if(!editing)return;let mac=editing,i=document.getElementById('ren'),v=i?i.value.trim():'';editing=null;let d=devByMac(mac);
+ if(i&&v!==(d.name||'')){d.name=v;getJ('/api/devname?mac='+encodeURIComponent(mac)+'&name='+encodeURIComponent(v)).then(()=>{log(v?('Renamed to '+v):'Name cleared');devList();}).catch(()=>log('Rename failed','err'));}
+ renderDev(lastDevices);}
+function renCancel(){editing=null;renderDev(lastDevices);}
 function wol(mac){getJ('/api/wol?mac='+encodeURIComponent(mac)).then(d=>log(d.ok?('Wake packet sent to '+mac):('WoL error: '+(d.error||'?'))));}
 function setProbe(on){getJ('/api/autoprobe?on='+on).then(()=>{log('Auto-fingerprint '+(on?'ON':'OFF'));document.getElementById('probeState').textContent=on?'ON':'OFF';});}
 function probe(ip){let cell=document.getElementById('cap_'+ip.replace(/\./g,'_'));cell.textContent='...';getJ('/api/devprobe?ip='+ip).then(d=>{if(!d.caps.length&&!d.ports.length){cell.innerHTML='<span class="dim">no open ports</span>';return;}let h=d.caps.map(c=>'<span class="cap">'+c+'</span>').join('');h+='<div class="hint">ports: '+d.ports.join(', ')+'</div>';cell.innerHTML=h;log(ip+': '+d.caps.join(', '));});}
@@ -2530,23 +3062,33 @@ function wifiScan(){log('Scanning WiFi...');getJ('/api/wifiscan').then(d=>{let t
 function setHome(){getJ('/api/rogue/sethome').then(d=>{log('Baseline: '+d.ssid);refresh();});}
 function rogueScan(){log('Hunting evil twins...');getJ('/api/rogue').then(d=>{if(!d.home){document.getElementById('rogueOut').innerHTML='<p class="hint">Set baseline first.</p>';return;}let o='<p>Baseline: <b>'+d.home+'</b></p>';if(!d.impostors.length)o+='<p class="ok">&#10003; No impostors.</p>';else{o+='<p class="alert">&#9888; '+d.impostors.length+' EVIL TWIN(S)</p><table><thead><tr><th>SSID</th><th>BSSID</th><th>Ch</th><th>RSSI</th></tr></thead><tbody>';d.impostors.forEach(a=>o+='<tr class="flag"><td>'+a.ssid+'</td><td>'+a.bssid+'</td><td>'+a.ch+'</td><td>'+a.rssi+'</td></tr>');o+='</tbody></table>';}document.getElementById('rogueOut').innerHTML=o;});}
 function svcAdd(){let h=document.getElementById('sHost').value,p=document.getElementById('sPort').value;if(!h)return;getJ('/api/svc/add?host='+encodeURIComponent(h)+'&port='+p).then(d=>{if(d.full){log('Service list is FULL (16 max) - remove one first.');}else{log('Added '+h);}svcList();});}
-function svcClear(){getJ('/api/svc/clear').then(svcList);}
-function svcList(){getJ('/api/svc/list').then(d=>{let tb=document.querySelector('#svcTbl tbody');tb.innerHTML='';d.svc.forEach(s=>tb.innerHTML+='<tr><td>'+s.host+'</td><td>'+s.port+'</td><td class="'+(s.state==1?'up':'down')+'">'+(s.state==1?'UP':(s.state==0?'DOWN':'...'))+'</td><td>'+(s.ms>=0?s.ms+' ms':'-')+'</td></tr>');});}
+function svcClear(){if(!confirm('Remove all monitored services?'))return;getJ('/api/svc/clear').then(()=>{log('All services removed');svcList();});}
+let lastSvc=[],svcHidden=new Set();
+function svcKey(s){return s.host+':'+s.port;}
+function svcRender(){let tb=document.querySelector('#svcTbl tbody');let rows=lastSvc.map((s,i)=>[s,i]).filter(x=>!svcHidden.has(svcKey(x[0])));
+ tb.innerHTML=rows.length?rows.map(([s,i])=>'<tr><td class="copy" title="Click to copy" onclick="copy(lastSvc['+i+'].host)">'+esc(s.host)+'</td><td>'+s.port+'</td><td class="'+(s.state==1?'up':'down')+'">'+(s.state==1?'UP':(s.state==0?'DOWN':'...'))+'</td><td>'+(s.ms>=0?s.ms+' ms':'-')+'</td><td style="text-align:right"><button class="act sm danger" onclick="svcDel('+i+')">Remove</button></td></tr>').join(''):'<tr><td colspan="5" class="hint" style="padding:14px 7px">No services yet. Add a host and port above to watch it.</td></tr>';}
+function svcList(){return getJ('/api/svc/list').then(d=>{lastSvc=d.svc;svcRender();});}
+function svcDel(i){let s=lastSvc[i];if(!s)return;let k=svcKey(s);svcHidden.add(k);svcRender();
+ later('Removed '+k,()=>postJ('/api/svc/delete',{host:s.host,port:s.port}).then(()=>svcList()).then(()=>svcHidden.delete(k)).catch(()=>{svcHidden.delete(k);svcRender();log('Remove failed','err');}),()=>{svcHidden.delete(k);svcRender();});}
 function hpSet(s){let p=document.getElementById('hpPort').value;getJ('/api/honeypot?state='+s+'&port='+p).then(()=>{log('Honeypot '+s);refresh();});}
 
 function loadEvents(){getJ('/api/events').then(d=>document.getElementById('evOut').textContent=d.events.length?d.events.join('\n'):'(no events)');}
-function clearLog(){getJ('/api/log/clear').then(()=>{log('Cleared');loadEvents();});}
+function clearLog(){if(!confirm('Clear the event log?'))return;getJ('/api/log/clear').then(()=>{log('Event log cleared');loadEvents();});}
 function oledSend(){let t=document.getElementById('oledTxt').value;getJ('/api/oled?text='+encodeURIComponent(t)).then(()=>log('OLED set'));}
 function led(s){getJ('/api/led?state='+s).then(()=>log('LED '+s));}
 function setTz(){let h=document.getElementById('tz').value;getJ('/api/tz?h='+h).then(()=>log('TZ set'));}
 function tgSave(){let t=document.getElementById('tgTok').value,c=document.getElementById('tgChat').value;getJ('/api/tg?token='+encodeURIComponent(t)+'&chat='+encodeURIComponent(c)).then(()=>log('Telegram saved - check your phone for a test message.'));}
+function tgCmd(on){postJ('/api/tg/cmd',{on:on}).then(()=>{log('Telegram bot commands '+(on?'ON':'OFF'));refresh();}).catch(()=>log('Failed','err'));}
+function mute(m){postJ('/api/mute',{min:m}).then(r=>{log(m?('Routine alerts muted for '+fmtDur(m*60)):'Alerts unmuted');refresh();}).catch(()=>log('Failed','err'));}
 function arpReset(){getJ('/api/arpreset').then(()=>log('ARP baseline reset.'));}
 function rlinkSave(en){let h=document.getElementById('rlHost').value,p=document.getElementById('rlPort').value,pa=document.getElementById('rlPath').value;getJ('/api/rlink?en='+en+'&host='+encodeURIComponent(h)+'&port='+p+'&path='+encodeURIComponent(pa)).then(()=>{log('Router Link '+(en?'enabled':'disabled')+'.');if(en){log('Run a scan to pull names.');}});}
 function mqttSave(en){let h=document.getElementById('mqHost').value,p=document.getElementById('mqPort').value,u=document.getElementById('mqUser').value,pw=document.getElementById('mqPass').value,pf=document.getElementById('mqPfx').value;getJ('/api/mqtt?en='+en+'&host='+encodeURIComponent(h)+'&port='+p+'&user='+encodeURIComponent(u)+'&pass='+encodeURIComponent(pw)+'&pfx='+encodeURIComponent(pf)).then(()=>log('MQTT '+(en?'enabled':'disabled')+'.'));}
 function reboot(){if(confirm('Reboot?'))getJ('/api/reboot').then(()=>log('Rebooting'));}
 setInterval(refresh,2000);
 setInterval(()=>{if(document.getElementById('svc').classList.contains('show'))svcList();},4000);
-window.onload=()=>{showTab((location.hash||'#dash').slice(1));refresh();devList();feed();log('NetMonitor PRO online.');};
+window.onload=()=>{let f=store('filter');if(f)document.getElementById('devFilter').value=f;document.getElementById('hideOff').checked=store('hideOff')==='1';
+ let cn=document.getElementById('cNet24');cn.addEventListener('mousemove',netHover);cn.addEventListener('mouseleave',()=>document.getElementById('netHover').textContent='bar height = latency, red = failed checks. Hover for details.');
+ showTab((location.hash||'#dash').slice(1));refresh();devList();feed();netLoad();log('NetMonitor PRO online.','quiet');};
 </script></body></html>
 )rawliteral";
 
@@ -2555,6 +3097,14 @@ window.onload=()=>{showTab((location.hash||'#dash').slice(1));refresh();devList(
 // ================================================================
 int devCountUsed() { int n = 0; for (int i = 0; i < MAX_DEV; i++) if (devices[i].used) n++; return n; }
 
+// Delete endpoints accept only POST with an "X-NM: 1" header. A browser can't add a custom
+// header to a cross-site request without a CORS preflight, which this server never approves,
+// so another web page can't fire them using your saved dashboard login (CSRF).
+bool apiPost() {
+    if (server.method() == HTTP_POST && server.header("X-NM") == "1") return true;
+    server.send(405, "application/json", "{\"ok\":false,\"error\":\"POST with X-NM header required\"}");
+    return false;
+}
 bool webAuth() {
     if (strlen(WEB_PASS) == 0) return true;
     if (server.authenticate(WEB_USER, WEB_PASS)) return true;
@@ -2575,7 +3125,7 @@ void handleStatus() {
     j += F("\"uptime\":\"") + uptimeStr() + F("\",\"time\":\"") + timeString() + F("\",\"heap\":") + String(ESP.getFreeHeap()) + ",";
 
     j += F("\"hpEnabled\":") + String(honeypotEnabled ? "true" : "false") + ",\"hpPort\":" + String(honeypotPort) + ",\"hpHits\":" + String(honeypotHits) + ",";
-    j += F("\"svcUp\":") + String(up) + F(",\"svcTotal\":") + String(total) + F(",\"devCount\":") + String(devCountUsed()) + F(",\"devOnline\":") + String(onlineCount()) + F(",\"devIdle\":") + String(idleCount()) + F(",\"uptimeS\":") + String(millis() / 1000) + ",";
+    j += F("\"svcUp\":") + String(up) + F(",\"svcTotal\":") + String(total) + F(",\"devCount\":") + String(devCountUsed()) + F(",\"devOnline\":") + String(onlineCount()) + F(",\"devIdle\":") + String(idleCount()) + F(",\"devUnknown\":") + String(unknownCount()) + F(",\"netMs\":") + String(netLastMs) + F(",\"tgCmd\":") + (tgCmdOn ? "true" : "false") + F(",\"muteUntil\":") + String(alertsMuted() ? muteUntil : 0) + F(",\"uptimeS\":") + String(millis() / 1000) + ",";
     j += F("\"alarm\":") + String(alarmActive ? "true" : "false") + ",\"lastAlert\":\"" + jsonEscape(lastAlert) + "\",";
     j += F("\"autoMin\":") + String(autoScanMin) + F(",\"lastScan\":") + String(lastDeviceScanEpoch) + ",";
     j += F("\"autoProbe\":") + String(autoProbe ? "true" : "false") + ",\"netUp\":" + String(netUp ? "true" : "false") + ",";
@@ -2598,7 +3148,7 @@ String devicesJson() {
         j += F("{\"ip\":\"") + devices[i].ip + F("\",\"mac\":\"") + devices[i].mac + F("\",\"vendor\":\"") + jsonEscape(devices[i].vendor) + "\",";
         j += F("\"name\":\"") + jsonEscape(devices[i].name) + F("\",\"host\":\"") + jsonEscape(devices[i].host) + F("\",\"caps\":\"") + jsonEscape(devices[i].caps) + F("\",\"ports\":\"") + jsonEscape(devices[i].ports) + "\",";
         j += F("\"first\":") + String(devices[i].first) + F(",\"last\":") + String(devices[i].last) + F(",\"isNew\":") + String(devices[i].isNew ? "true" : "false")
-           + F(",\"watch\":") + String(devices[i].watch ? "true" : "false") + ",\"away\":" + String(devices[i].away ? "true" : "false")
+           + F(",\"watch\":") + String(devices[i].watch ? "true" : "false") + F(",\"known\":") + String(devices[i].known ? "true" : "false") + ",\"away\":" + String(devices[i].away ? "true" : "false")
            + F(",\"online\":") + String(devState(devices[i]) == 2 ? "true" : "false") + F(",\"idle\":") + String(devState(devices[i]) == 1 ? "true" : "false") + ",\"since\":" + String(devices[i].since)
            + F(",\"learn\":") + String(learnDaysLeft(i)) + F(",\"unusual\":") + String((unusualAt[i] && time(nullptr) - unusualAt[i] < 7200UL) ? "true" : "false") + "}"; }
     j += F("],\"awayMin\":") + String(awayMin) + F(",\"autoMin\":") + String(autoScanMin) + "}"; return j;
@@ -2610,12 +3160,81 @@ void handleDevScan() {
     server.send(200, "application/json", devicesJson());   // answer fast...
     startEnrich(autoProbe);                                  // ...names/caps fill in from loop()
 }
+// 24 h internet history, oldest bucket first: {"p":period,"len":300,"b":[[ms,ok,n],...],"out":[[start,dur],...]}
+void handleNet() {
+    time_t now = time(nullptr);
+    if (now > 100000) nlNetAdvance(netHist, netLastP, now / NL_NET_PERIOD);
+    int up, avg; nlNetStats(netHist, &up, &avg);
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN); server.send(200, "application/json", "");
+    String j = String(F("{\"p\":")) + String(netLastP) + F(",\"len\":") + String(NL_NET_PERIOD) + F(",\"up\":") + String(up) + F(",\"avg\":") + String(avg)
+             + F(",\"last\":") + String(netLastMs) + F(",\"netUp\":") + (netUp ? "true" : "false") + F(",\"downSince\":") + String(netDownSince)
+             + F(",\"line\":\"") + jsonEscape(netSummaryLine()) + F("\",\"b\":[");
+    for (int k = 0; k < NL_NET_BUCKETS; k++) {
+        const NlNetBucket& b = netHist[(netLastP + 1 + k) % NL_NET_BUCKETS];
+        j += (k ? ",[" : "[") + String(b.ms) + "," + String(b.ok) + "," + String(b.n) + "]";
+        if (j.length() > 700) { server.sendContent(j); j = ""; }
+    }
+    j += F("],\"out\":[");
+    bool first = true;
+    for (int i = 0; i < MAX_OUTAGE; i++) if (outages[i].start) { j += (first ? "[" : ",[") + String(outages[i].start) + "," + String(outages[i].dur) + "]"; first = false; }
+    j += "]}"; server.sendContent(j); server.sendContent("");
+}
+void handleTgCmd() { tgCmdOn = server.arg("on") == "1"; saveConfig(); server.send(200, "application/json", "{\"ok\":true}"); }
+void handleMute() {
+    int m = server.arg("min").toInt(); time_t now = time(nullptr);
+    if (m <= 0) { muteUntil = 0; logEvent("SYS", F("Alerts unmuted")); }
+    else if (now > 100000) { if (m > 1440) m = 1440; muteUntil = now + m * 60UL; logEvent("SYS", "Routine alerts muted for " + fmtDur(m * 60UL)); }
+    server.send(200, "application/json", String(F("{\"ok\":true,\"muteUntil\":")) + String(alertsMuted() ? muteUntil : 0) + "}");
+}
 void handleDevList() { server.send(200, "application/json", devicesJson()); }
 void handleDevForget() {
     for (int i = 0; i < MAX_DEV; i++) { devices[i].used = false; resetBehav(i); }
     LittleFS.remove("/devices.txt"); LittleFS.remove("/behav.bin");
     baselineScan = true; baselineNew = 0;
     server.send(200, "application/json", "{\"ok\":true}");
+}
+// Forget selected devices: macs=AA:BB:..,CC:DD:.. They come back as new if seen again.
+void handleDevDelete() {
+    String macs = server.arg("macs") + ","; int removed = 0, p = 0;
+    while (p < (int)macs.length()) {
+        int c = macs.indexOf(',', p); String mac = macs.substring(p, c); mac.trim(); p = c + 1;
+        if (mac.length() != 17) continue;
+        for (int i = 0; i < MAX_DEV; i++) if (devices[i].used && devices[i].mac.equalsIgnoreCase(mac)) {
+            logEvent("DEVICE", String(F("Forgot ")) + devLabel(devices[i]) + " (" + devices[i].mac + ")");
+            Dev& d = devices[i]; d.used = false; d.mac = ""; d.ip = ""; d.vendor = ""; d.name = ""; d.host = ""; d.caps = ""; d.ports = "";
+            d.watch = false; d.away = false; d.alertPending = false; d.known = false;
+            resetBehav(i); learnFrom[i] = 0; removed++;
+            break;
+        }
+    }
+    if (removed) { saveDevices(); saveBehav(); }
+    server.send(200, "application/json", String(F("{\"ok\":true,\"removed\":")) + String(removed) + "}");
+}
+int unknownCount() { int n = 0; for (int i = 0; i < MAX_DEV; i++) if (devices[i].used && !devices[i].known) n++; return n; }
+String unknownNames(int maxN) {
+    String s = ""; int n = 0;
+    for (int i = 0; i < MAX_DEV; i++) if (devices[i].used && !devices[i].known) {
+        if (n++ >= maxN) { s += ", ..."; break; }
+        s += (s.length() ? ", " : "") + devLabel(devices[i]) + " (" + devices[i].vendor + ")";
+    }
+    return s;
+}
+// Mark devices as yours (on=1, default) or back to unknown (on=0): macs=AA:..,BB:..
+int approveDevices(const String& macList, bool on) {
+    String macs = macList + ","; int n = 0, p = 0;
+    while (p < (int)macs.length()) {
+        int c = macs.indexOf(',', p); String mac = macs.substring(p, c); mac.trim(); p = c + 1;
+        for (int i = 0; i < MAX_DEV; i++) if (devices[i].used && devices[i].mac.equalsIgnoreCase(mac) && devices[i].known != on) {
+            devices[i].known = on; n++;
+            logEvent("DEVICE", String(on ? F("Approved ") : F("Marked unknown ")) + devLabel(devices[i]) + " (" + devices[i].mac + ")");
+        }
+    }
+    if (n) saveDevices();
+    return n;
+}
+void handleDevApprove() {
+    int n = approveDevices(server.arg("macs"), server.arg("on") != "0");
+    server.send(200, "application/json", String(F("{\"ok\":true,\"changed\":")) + String(n) + "}");
 }
 void handleDevWatch() {
     String mac = server.arg("mac"); bool on = server.arg("on") == "1";
@@ -2684,15 +3303,10 @@ void handleDevProbe() {
 // ================================================================
 //  BEHAVIOR LEARNING  +  PORT-CHANGE ALERTS
 // ================================================================
-int  bGet(int d, int s) { return (behav[d][s >> 2] >> ((s & 3) * 2)) & 3; }
-void bSet(int d, int s, int v) { int sh = (s & 3) * 2; behav[d][s >> 2] = (behav[d][s >> 2] & ~(3 << sh)) | ((v & 3) << sh); }
+int  bGet(int d, int s) { return nlBehavGet(behav[d], s); }
+void bSet(int d, int s, int v) { nlBehavSet(behav[d], s, v); }
 int  slotOf(time_t t) { struct tm* tm = localtime(&t); return tm->tm_wday * 24 + tm->tm_hour; }
-int  learnDaysLeft(int i) {
-    unsigned long now = time(nullptr);
-    if (learnFrom[i] < 100000 || now < 100000) return LEARN_DAYS;
-    unsigned long el = now - learnFrom[i];
-    return el >= LEARN_DAYS * 86400UL ? 0 : LEARN_DAYS - (int)(el / 86400UL);
-}
+int  learnDaysLeft(int i) { return nlLearnDaysLeft(learnFrom[i], time(nullptr), LEARN_DAYS); }
 int  alwaysOnSlots(int i) { int c = 0; for (int s = 0; s < 168; s++) if (bGet(i, s) >= 2) c++; return c; }
 void resetBehav(int i) {
     memset(behav[i], 0, 42); unsigned long now = time(nullptr); learnFrom[i] = now > 100000 ? now : 0;
@@ -2894,10 +3508,12 @@ String buildSummary() {
     String m = String(F("Daily summary - ")) + ds + "\n";
     m += F("\nDevices: ") + String(onlineCount()) + F(" online of ") + String(devCountUsed()) + " known";
     if (dNew) m += ", " + String(dNew) + " new";
+    if (int u = unknownCount()) m += F("\nNot approved yet: ") + String(u) + " - " + unknownNames(5);
     String home = "";
     for (int i = 0; i < MAX_DEV; i++) if (devices[i].used && devices[i].watch)
         home += "\n  " + devLabel(devices[i]) + ": home " + fmtMin(onMin[i]) + (devOnline(devices[i]) ? " (home now)" : " (away now)");
     if (home.length()) m += F("\nWho was home:") + home;
+    m += F("\nInternet (24 h): ") + netSummaryLine();
     m += F("\nUnusual activity: ") + String(dUnusual) + F("  |  Port changes: ") + String(dPorts);
     m += F("\nWi-Fi: ") + String(dWifiNew) + F(" new network(s) nearby, quietest channel ") + String(bestChannelOverall()) + " (you: " + String(WiFi.channel()) + ")";
     if (dTwin) m += "\n!! " + String(dTwin) + F(" possible evil twin(s) of your network");
@@ -2922,14 +3538,13 @@ void intelTick() {
     if (curSlot < 0) { curSlot = s; return; }
     if (s == curSlot) return;
     if (scannedThisHour) for (int i = 0; i < MAX_DEV; i++) if (devices[i].used) {
-        int v = bGet(i, curSlot);
-        if (seenHour[i]) v = (v + 2 > 3) ? 3 : v + 2; else if (v > 0) v--;
-        bSet(i, curSlot, v);
+        bSet(i, curSlot, nlBehavStep(bGet(i, curSlot), seenHour[i]));
     }
     for (int i = 0; i < MAX_DEV; i++) { seenHour[i] = false; if (devices[i].used && learnFrom[i] < 100000) learnFrom[i] = now; }
     scannedThisHour = false; curSlot = s;
     saveBehav();
     if (apsDirty) { saveAps(); apsDirty = false; }
+    saveNet();
     struct tm* tm = localtime(&now);
     if (sumOn && tm->tm_hour == sumHour && tm->tm_yday != sumDay) { sumDay = tm->tm_yday; saveConfig(); sendSummary(); }
 }
@@ -2977,6 +3592,18 @@ void handleWifiTrust() {
         saveConfig(); logEvent("WIFI", String(on ? "Trusted " : "Untrusted ") + b);
     }
     server.send(200, "application/json", "{\"ok\":true}");
+}
+// Forget Wi-Fi log entries: bssids=AA:BB:..,.. (also drops them from the trusted list)
+void handleWifiDelete() {
+    String list = server.arg("bssids") + ","; list.toUpperCase(); int removed = 0, p = 0;
+    while (p < (int)list.length()) {
+        int c = list.indexOf(',', p); String b = list.substring(p, c); b.trim(); p = c + 1;
+        if (b.length() != 17) continue;
+        for (int a = 0; a < MAX_AP; a++) if (aps[a].used && bssStr(aps[a].b).equalsIgnoreCase(b)) { aps[a].used = false; aps[a].ssid = ""; removed++; break; }
+        trustB.replace(b + ",", "");
+    }
+    if (removed) { saveAps(); saveConfig(); logEvent("WIFI", String(F("Forgot ")) + String(removed) + F(" network(s) from the log")); }
+    server.send(200, "application/json", String(F("{\"ok\":true,\"removed\":")) + String(removed) + "}");
 }
 void handleSumSet() {
     if (server.hasArg("on")) sumOn = server.arg("on") == "1";
@@ -3028,6 +3655,14 @@ void handleSvcAdd() { String host = server.arg("host"); int port = server.arg("p
     if (host.length() && port > 0) for (int i = 0; i < MAX_SVC; i++) if (!services[i].used) { services[i].used = true; services[i].host = host; services[i].port = port; services[i].state = -1; services[i].ms = -1; added = true; break; }
     saveConfig(); lastSvcCheck = 0;
     server.send(200, "application/json", added ? "{\"ok\":true}" : "{\"ok\":false,\"full\":true}"); }
+void handleSvcDelete() {
+    String host = server.arg("host"); int port = server.arg("port").toInt(); bool removed = false;
+    for (int i = 0; i < MAX_SVC; i++) if (services[i].used && services[i].port == port && services[i].host == host) {
+        services[i].used = false; services[i].host = ""; removed = true; break;
+    }
+    if (removed) saveConfig();
+    server.send(200, "application/json", removed ? "{\"ok\":true}" : "{\"ok\":false}");
+}
 void handleSvcClear() { for (int i = 0; i < MAX_SVC; i++) services[i].used = false; saveConfig(); server.send(200, "application/json", "{\"ok\":true}"); }
 void handleSvcList() { String j = "{\"svc\":["; bool first = true;
     for (int i = 0; i < MAX_SVC; i++) { if (!services[i].used) continue; if (!first) j += ","; first = false;
@@ -3043,16 +3678,30 @@ void handleHoneypot() { String st = server.arg("state"); int port = server.arg("
 void handleEvents() { String j = "{\"events\":["; int cnt = (evHead < EVLOG) ? evHead : EVLOG; bool first = true;
     for (int i = 0; i < cnt; i++) { int idx = ((evHead - 1 - i) % EVLOG + EVLOG) % EVLOG; if (!evLog[idx].length()) continue; if (!first) j += ","; first = false; j += "\"" + jsonEscape(evLog[idx]) + "\""; }
     j += "]}"; server.send(200, "application/json", j); }
-void handleDownloadLog() { if (!LittleFS.exists("/events.log")) { server.send(200, "text/plain", "(empty)"); return; } File f = LittleFS.open("/events.log", "r"); server.streamFile(f, "text/plain"); f.close(); }
-void handleClearLog() { LittleFS.remove("/events.log"); evHead = 0; for (int i = 0; i < EVLOG; i++) evLog[i] = ""; server.send(200, "application/json", "{\"ok\":true}"); }
+void handleDownloadLog() {
+    server.sendHeader("Content-Disposition", "attachment; filename=netmonitor-events.txt");
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN); server.send(200, "text/plain", "");
+    bool any = false; char buf[256];
+    const char* files[] = { "/events.old", "/events.log" };
+    for (const char* fn : files) {
+        File f = LittleFS.open(fn, "r"); if (!f) continue;
+        while (f.available()) { size_t n = f.read((uint8_t*)buf, sizeof(buf)); if (!n) break; server.sendContent(buf, n); any = true; yield(); }
+        f.close();
+    }
+    if (!any) server.sendContent("(empty)\n");
+    server.sendContent("");
+}
+void handleClearLog() { LittleFS.remove("/events.log"); LittleFS.remove("/events.old"); evHead = 0; for (int i = 0; i < EVLOG; i++) evLog[i] = ""; server.send(200, "application/json", "{\"ok\":true}"); }
 
 void handleOled() { oledMsg(server.arg("text")); server.send(200, "application/json", "{\"ok\":true}"); }
 void handleLed() { bool on = (server.arg("state") == "on"); digitalWrite(LED_PIN, on ? LOW : HIGH); server.send(200, "application/json", "{\"ok\":true}"); }
 void handleTz() { tzOffset = (long)(server.arg("h").toFloat() * 3600); configTime(tzOffset, 0, "pool.ntp.org"); saveConfig(); server.send(200, "application/json", "{\"ok\":true}"); }
 void handleDevCsv() {
-    String csv = "ip,mac,vendor,first_seen,last_seen\n";
+    auto q = [](String v) { v.replace("\"", "\"\""); return "\"" + v + "\""; };   // CSV-quote names that may contain commas
+    String csv = "ip,mac,name,host,vendor,approved,watched,first_seen,last_seen\n";
     for (int i = 0; i < MAX_DEV; i++) if (devices[i].used)
-        csv += devices[i].ip + "," + devices[i].mac + "," + devices[i].vendor + "," + String(devices[i].first) + "," + String(devices[i].last) + "\n";
+        csv += devices[i].ip + "," + devices[i].mac + "," + q(devices[i].name) + "," + q(devices[i].host) + "," + q(devices[i].vendor) + ","
+             + (devices[i].known ? "yes" : "no") + "," + (devices[i].watch ? "yes" : "no") + "," + String(devices[i].first) + "," + String(devices[i].last) + "\n";
     server.sendHeader("Content-Disposition", "attachment; filename=devices.csv");
     server.send(200, "text/csv", csv);
 }
@@ -3097,7 +3746,8 @@ void setup() {
     for (int i = 0; i < MAX_SVC; i++) services[i].used = false;
     for (int i = 0; i < MAX_DEV; i++) devices[i].used = false;
     Serial.println(String(F("\nReset reason: ")) + ESP.getResetReason());
-    loadConfig(); loadDevices(); loadBehav(); loadAps();
+    loadEvents(); loadConfig(); loadDevices(); loadBehav(); loadAps(); loadNet();
+    if (devCountUsed() == 0) baselineScan = true;   // first run: the first scan is your baseline (approved, one summary message)
     for (int i = 0; i < MAX_DEV; i++) { wasOn[i] = devices[i].used && devOnline(devices[i]); seenHour[i] = false; unusualAt[i] = 0; probedAt[i] = 0; onMin[i] = 0; }
     if (strlen(TG_TOKEN_HARDCODED) > 0)  tgToken  = TG_TOKEN_HARDCODED;
     if (strlen(TG_CHATID_HARDCODED) > 0) tgChatId = TG_CHATID_HARDCODED;
@@ -3122,6 +3772,13 @@ void setup() {
     server.on("/api/devforget", [](){ if (!webAuth()) return; handleDevForget(); });
     server.on("/api/devname", [](){ if (!webAuth()) return; handleDevName(); });
     server.on("/api/devwatch", [](){ if (!webAuth()) return; handleDevWatch(); });
+    server.on("/api/dev/delete", [](){ if (!webAuth() || !apiPost()) return; handleDevDelete(); });
+    server.on("/api/net", [](){ if (!webAuth()) return; handleNet(); });
+    server.on("/api/tg/cmd", [](){ if (!webAuth() || !apiPost()) return; handleTgCmd(); });
+    server.on("/api/mute", [](){ if (!webAuth() || !apiPost()) return; handleMute(); });
+    server.on("/api/dev/approve", [](){ if (!webAuth() || !apiPost()) return; handleDevApprove(); });
+    server.on("/api/svc/delete", [](){ if (!webAuth() || !apiPost()) return; handleSvcDelete(); });
+    server.on("/api/wifi/delete", [](){ if (!webAuth() || !apiPost()) return; handleWifiDelete(); });
     server.on("/api/awaymin", [](){ if (!webAuth()) return; handleAwayMin(); });
     server.on("/api/behav", [](){ if (!webAuth()) return; handleBehav(); });
     server.on("/api/wifienv", [](){ if (!webAuth()) return; handleWifiEnv(); });
@@ -3179,6 +3836,7 @@ void setup() {
     server.on("/api/led", [](){ if (!webAuth()) return; handleLed(); });
     server.on("/api/tz", [](){ if (!webAuth()) return; handleTz(); });
     server.on("/api/reboot", [](){ if (!webAuth()) return; handleReboot(); });
+    server.collectHeaders("X-NM");   // read by apiPost()
     server.onNotFound([]() { server.send(404, "text/plain", "Not Found"); });
 
     server.begin(); MDNS.addService("http", "tcp", 80);
@@ -3296,6 +3954,8 @@ void mqttDiscovery() {
     mqtt.publish("homeassistant/sensor/nm_devices/config",   (String("{\"name\":\"NetMonitor Devices\",\"stat_t\":\"") + st + "/devices\",\"uniq_id\":\"nm_devices\",\"ic\":\"mdi:lan\"," + devj + "}").c_str(), true);
     mqtt.publish("homeassistant/sensor/nm_online/config",    (String("{\"name\":\"NetMonitor Online\",\"stat_t\":\"") + st + "/online\",\"uniq_id\":\"nm_online\",\"ic\":\"mdi:lan-connect\"," + devj + "}").c_str(), true);
     mqtt.publish("homeassistant/sensor/nm_rssi/config",      (String("{\"name\":\"NetMonitor RSSI\",\"stat_t\":\"") + st + "/rssi\",\"uniq_id\":\"nm_rssi\",\"unit_of_meas\":\"dBm\",\"dev_cla\":\"signal_strength\"," + devj + "}").c_str(), true);
+    mqtt.publish("homeassistant/sensor/nm_unknown/config",   (String("{\"name\":\"NetMonitor Unknown Devices\",\"stat_t\":\"") + st + "/unknown\",\"uniq_id\":\"nm_unknown\",\"ic\":\"mdi:help-network\"," + devj + "}").c_str(), true);
+    mqtt.publish("homeassistant/sensor/nm_latency/config",   (String("{\"name\":\"NetMonitor Internet Latency\",\"stat_t\":\"") + st + "/latency\",\"uniq_id\":\"nm_latency\",\"unit_of_meas\":\"ms\",\"ic\":\"mdi:timer-outline\"," + devj + "}").c_str(), true);
     mqtt.publish("homeassistant/binary_sensor/nm_net/config", (String("{\"name\":\"NetMonitor Internet\",\"stat_t\":\"") + st + "/internet\",\"uniq_id\":\"nm_net\",\"dev_cla\":\"connectivity\"," + devj + "}").c_str(), true);
     mqtt.publish("homeassistant/binary_sensor/nm_arp/config", (String("{\"name\":\"NetMonitor ARP Alert\",\"stat_t\":\"") + st + "/arp_alert\",\"uniq_id\":\"nm_arp\",\"dev_cla\":\"problem\"," + devj + "}").c_str(), true);
 }
@@ -3303,6 +3963,8 @@ void mqttPublishState() {
     if (!mqtt.connected()) return;
     mqttPub("devices", String(devCountUsed()));
     mqttPub("online", String(onlineCount()));
+    mqttPub("unknown", String(unknownCount()));
+    if (netLastMs >= 0) mqttPub("latency", String(netLastMs));
     mqttPub("rssi", String(WiFi.RSSI()));
     mqttPub("honeypot_hits", String(honeypotHits));
     mqttPub("uptime", uptimeStr());
@@ -3334,6 +3996,11 @@ void mqttLoop() {}
 // ================================================================
 void loop() {
     server.handleClient(); MDNS.update(); ArduinoOTA.handle(); honeypotLoop(); mqttLoop();
+    if (scanRequested && enrichIdx < 0) {   // /scan from Telegram
+        scanRequested = false; deviceScan(autoScanStart, autoScanEnd); startEnrich(autoProbe);
+        logEvent("SYS", F("Scan requested via Telegram"));
+    }
+    tgLoop();
     enrichStep();
     envLoop();
     if (millis() - lastIntelTick >= 10000) { lastIntelTick = millis(); intelTick(); }
@@ -3341,18 +4008,8 @@ void loop() {
 
     if (millis() - lastSvcCheck >= 15000) { lastSvcCheck = millis(); checkServices(); }
 
-    // Internet (WAN) reachability monitor: TCP-probe a public DNS every 30s; alert on change
-    if (millis() - lastNetCheck >= 30000) {
-        lastNetCheck = millis();
-        WiFiClient c; c.setTimeout(1500);
-        bool up = c.connect("1.1.1.1", 53) || c.connect("8.8.8.8", 53);
-        c.stop();
-        if (up != netUp) {
-            netUp = up;
-            logEvent("INTERNET", up ? "Internet connection RESTORED" : "Internet connection DOWN");
-            tgSend(up ? "Internet is back online" : "Internet connection went DOWN");
-        }
-    }
+    // Internet (WAN) reachability + latency: TCP-connect to a public DNS every 30 s
+    if (millis() - lastNetCheck >= 30000) { lastNetCheck = millis(); checkInternet(); }
 
     // Automatic background device sweep -> upsertDevice() fires new-device alerts/Telegram on its own
     if (autoScanMin > 0 && millis() - lastAutoScan >= (unsigned long)autoScanMin * 60000UL) {

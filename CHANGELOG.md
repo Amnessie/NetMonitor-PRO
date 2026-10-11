@@ -4,7 +4,37 @@ All notable changes to NetMonitor PRO are documented here.
 
 ---
 
-## v18 — October 2026 (current)
+## Unreleased
+
+### Added
+- **Known vs. unknown devices** — new devices stay UNKNOWN until you approve them (row menu, bulk bar or `/approve` in Telegram); dashboard card, "unknown only" filter, daily-summary line, MQTT sensor, CSV column. Devices from before this update count as approved
+- **Telegram bot commands** — `/status`, `/who`, `/unknown`, `/approve`, `/scan`, `/net`, `/mute`, `/unmute`, `/help`; only your chat id is obeyed; old commands sent while the monitor was offline are ignored
+- **Mute** — pause routine Telegram alerts for a while (Telegram `/mute 2h`, System tab, or click the header pill to unmute); ARP, evil-twin and honeypot alerts always get through
+- **Internet history** — 24 h latency and uptime chart on the dashboard, outage list with durations, uptime in the daily summary and `/net`, latency sensor in Home Assistant; saved hourly so it survives reboots
+- **Remove single entries** — forget one device (or several at once), remove one monitored service, forget one network from the Wi-Fi log. Every delete shows an Undo toast for 6 s
+- **Multi-select on the Devices tab** — tick devices, then Watch / Unwatch / Forget them together; select-all applies to the rows the filter shows
+- **Sortable device columns** (name, IP, MAC, vendor, status) and a per-row `···` action menu: probe, inline rename, Wake-on-LAN, weekly pattern, copy IP/MAC, forget
+- **Toast notifications** for every action, click-to-copy IPs and MACs, empty-state hints, a busy state on Scan Network
+- **Light / dark / auto theme** and **keyboard shortcuts** (`1`–`8`, `/`, `R`, `T`, `?`, `Esc`); theme, sort, filter and hide-offline are remembered in the browser
+- **CI** — GitHub Actions compiles the sketch for every feature-flag combination and runs PC unit tests (`tests/run_tests.sh`) on each pull request
+- `ENABLE_OLED` flag to build without a display; all feature flags can be overridden with `-D` at build time
+
+### Changed
+- New delete endpoints (`/api/dev/delete`, `/api/svc/delete`, `/api/wifi/delete`) accept only POST with an `X-NM: 1` header, so other websites can't trigger them with your saved login
+- "Clear all" services and "Clear" event log now ask for confirmation
+- Tables scroll sideways inside their box on phones instead of widening the page
+
+### Fixed
+- **Daily summary sent up to 4 times** (00, 05, 10, 15 past the hour): Telegram echoes the message back and the summary's reply was too big for the small TLS buffer, so a delivered summary looked failed and was retried. Now a retry only happens when the message provably didn't go out. This also makes the summary counters reset properly each day
+- Event log is loaded back at boot (it was written to flash but never read) and rolls over at 32 KB instead of growing until the flash is full; entries now include the date
+- Internet down/up: no more Telegram attempt while the internet is down; one message on recovery with the outage length. A single lost check no longer counts as an outage
+- A fresh install's first scan is treated as the baseline (one summary message instead of one alert per device)
+- README OLED wiring now matches the sketch (SDA → D6/GPIO12, SCL → D5/GPIO14)
+- Honeypot uses `WiFiServer::accept()` (the deprecated `available()` was the only compiler warning)
+
+---
+
+## v18 — October 2026
 
 ### Added
 - **Behavior learning** — 7-day × 24-hour activity pattern per device stored in flash; unusual-hour and always-on-device-offline alerts after the learning period
