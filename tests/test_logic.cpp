@@ -185,6 +185,82 @@ static void testParseMinutes() {
     CHECK_EQ(nlParseMinutes("99999999999"), -1);
 }
 
+static void testDiscoveryParsers() {
+    char out[64], name[48], model[48];
+    const char* ssdp = "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nlocation:  http://192.168.1.20:8060/dial/dd.xml \r\nSERVER: Roku/9.4 UPnP/1.0\r\n\r\n";
+    CHECK_EQ(nlHeader(ssdp, "LOCATION", out, sizeof(out)) > 0, 1);
+    CHECK_EQ(streq(out, "http://192.168.1.20:8060/dial/dd.xml"), 1);
+    CHECK_EQ(nlHeader(ssdp, "server", out, sizeof(out)) > 0 && streq(out, "Roku/9.4 UPnP/1.0"), 1);
+    CHECK_EQ(nlHeader(ssdp, "USN", out, sizeof(out)), -1);
+    CHECK_EQ(nlHeader("LOCATIONX: a\r\n", "LOCATION", out, sizeof(out)), -1);
+
+    const char* xml = "<?xml version=\"1.0\"?><root><device><deviceType>urn:x</deviceType>"
+                      "<friendlyName>[TV] Samsung &amp; Co &#39;7&#39;</friendlyName><manufacturer>Samsung</manufacturer>"
+                      "<modelName xmlns:x=\"y\">QE55Q60</modelName><friendlyNameX>no</friendlyNameX></device></root>";
+    CHECK_EQ(nlXmlTag(xml, "friendlyName", out, sizeof(out)) > 0, 1);
+    CHECK_EQ(streq(out, "[TV] Samsung & Co '7'"), 1);
+    CHECK_EQ(nlXmlTag(xml, "modelName", out, sizeof(out)) > 0 && streq(out, "QE55Q60"), 1);   // tag with attributes
+    CHECK_EQ(nlXmlTag(xml, "serialNumber", out, sizeof(out)), -1);
+    CHECK_EQ(nlXmlTag("<friendlyName>cut off", "friendlyName", out, sizeof(out)), -1);
+    CHECK_EQ(nlXmlTag("<friendlyName>A|B</friendlyName>", "friendlyName", out, sizeof(out)) > 0 && streq(out, "A/B"), 1);   // no '|' in stored names
+
+    CHECK_EQ(nlMdnsName("googlecast", "Chromecast-Ultra-1a2b._googlecast._tcp.local", "id=1a2b;md=Chromecast Ultra;fn=Living Room TV;ca=4101", name, sizeof(name), model, sizeof(model)), 1);
+    CHECK_EQ(streq(name, "Living Room TV") && streq(model, "Chromecast Ultra"), 1);
+    CHECK_EQ(nlMdnsName("airplay", "Bedroom Apple TV._airplay._tcp.local", "deviceid=AA;model=AppleTV6,2;srcvers=1", name, sizeof(name), model, sizeof(model)), 1);
+    CHECK_EQ(streq(name, "Bedroom Apple TV") && streq(model, "AppleTV6,2"), 1);
+    CHECK_EQ(nlMdnsName("raop", "A1B2C3D4E5F6@Kitchen Speaker._raop._tcp.local", "am=AudioAccessory5,1", name, sizeof(name), model, sizeof(model)), 1);
+    CHECK_EQ(streq(name, "Kitchen Speaker") && streq(model, "AudioAccessory5,1"), 1);
+    CHECK_EQ(nlMdnsName("ipp", "HP OfficeJet 8020._ipp._tcp.local", "txtvers=1;ty=HP OfficeJet Pro 8020 series", name, sizeof(name), model, sizeof(model)), 1);
+    CHECK_EQ(streq(name, "HP OfficeJet 8020") && streq(model, "HP OfficeJet Pro 8020 series"), 1);
+    CHECK_EQ(nlMdnsName("workstation", "nas [00:11:32:aa:bb:cc]._workstation._tcp.local", "", name, sizeof(name), model, sizeof(model)), 1);
+    CHECK_EQ(streq(name, "nas") && model[0] == 0, 1);
+    CHECK_EQ(nlMdnsName("esphomelib", "plug-3._esphomelib._tcp.local", "friendly_name=Desk Plug;board=esp01_1m", name, sizeof(name), model, sizeof(model)), 1);
+    CHECK_EQ(streq(name, "Desk Plug") && streq(model, "esp01_1m"), 1);
+    CHECK_EQ(nlMdnsName("hap", "Hue Bridge 3A1B._hap._tcp.local", "md=BSB002;c#=2", name, sizeof(name), model, sizeof(model)), 1);
+    CHECK_EQ(streq(name, "Hue Bridge 3A1B") && streq(model, "BSB002"), 1);
+    CHECK_EQ(nlMdnsName("googlecast", "x._googlecast._tcp.local", "id=1", name, sizeof(name), model, sizeof(model)), 0);   // no fn
+    CHECK_EQ(nlMdnsName("hap", nullptr, nullptr, name, sizeof(name), model, sizeof(model)), 0);
+    // long values are cut, still terminated
+    char tiny[6];
+    CHECK_EQ(nlTxt("fn=Living Room", "fn", tiny, sizeof(tiny)), 5);
+    CHECK_EQ(streq(tiny, "Livin"), 1);
+}
+
+static void testSecurityScore() {
+    CHECK_EQ(nlPortRisk(23, false), 2);
+    CHECK_EQ(nlPortRisk(21, false), 1);
+    CHECK_EQ(nlPortRisk(445, false), 0);
+    CHECK_EQ(nlPortRisk(445, true), 2);          // file sharing on the router is a problem
+    CHECK_EQ(nlPortRisk(22, false), -1);
+    CHECK_EQ(nlPortRisk(443, true), -1);
+    CHECK_EQ(nlPortRisk(5900, false), 1);
+    uint8_t none[1] = { 0 };
+    CHECK_EQ(nlSecScore(none, 0), 100);
+    uint8_t mixed[4] = { 0, 1, 2, 3 };           // 3 + 8 + 15 + 30 = 56
+    CHECK_EQ(nlSecScore(mixed, 4), 44);
+    uint8_t lots[5] = { 3, 3, 3, 3, 9 };         // floors at 0, out-of-range severity counts as critical
+    CHECK_EQ(nlSecScore(lots, 5), 0);
+    CHECK_EQ(nlGrade(100), 'A'); CHECK_EQ(nlGrade(90), 'A'); CHECK_EQ(nlGrade(89), 'B');
+    CHECK_EQ(nlGrade(75), 'B'); CHECK_EQ(nlGrade(60), 'C'); CHECK_EQ(nlGrade(40), 'D'); CHECK_EQ(nlGrade(39), 'F');
+}
+
+static void testSchedules() {
+    const uint8_t weekdays = 0x3E;                // Mon..Fri
+    CHECK_EQ(nlSchedDue(weekdays, 7, 0, 1, 7, 0), 1);      // Monday 07:00
+    CHECK_EQ(nlSchedDue(weekdays, 7, 0, 1, 7, 1), 0);
+    CHECK_EQ(nlSchedDue(weekdays, 7, 0, 0, 7, 0), 0);      // Sunday not selected
+    CHECK_EQ(nlSchedDue(weekdays, 7, 0, 6, 7, 0), 0);      // Saturday not selected
+    CHECK_EQ(nlSchedDue(0x7F, 23, 59, 6, 23, 59), 1);
+    CHECK_EQ(nlSchedDue(0x7F, 0, 0, 7, 0, 0), 0);          // bad weekday
+    // next run
+    CHECK_EQ(nlSchedNextMin(weekdays, 7, 0, 1, 7, 0), 0);          // right now
+    CHECK_EQ(nlSchedNextMin(weekdays, 7, 0, 1, 6, 30), 30);        // later today
+    CHECK_EQ(nlSchedNextMin(weekdays, 7, 0, 1, 7, 1), 1439);       // tomorrow (Tuesday)
+    CHECK_EQ(nlSchedNextMin(weekdays, 7, 0, 5, 8, 0), 3 * 1440 - 60);  // Friday after 07:00 -> Monday
+    CHECK_EQ(nlSchedNextMin(0x02, 7, 0, 1, 8, 0), 7 * 1440 - 60);  // Mondays only, just missed -> next week
+    CHECK_EQ(nlSchedNextMin(0, 7, 0, 1, 8, 0), -1);
+}
+
 int main() {
     testDevState();
     testBehavPacking();
@@ -194,6 +270,9 @@ int main() {
     testNetHistory();
     testTelegramParsing();
     testParseMinutes();
+    testDiscoveryParsers();
+    testSecurityScore();
+    testSchedules();
     std::printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

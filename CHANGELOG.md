@@ -7,6 +7,11 @@ All notable changes to NetMonitor PRO are documented here.
 ## Unreleased
 
 ### Added
+- **Device names from the devices themselves** — background mDNS (Cast, AirPlay, RAOP, IPP, HomeKit, device-info, Spotify Connect, ESPHome, workstation) and UPnP/SSDP discovery fills in a friendly name and model per device; "Find names" button; shown in the table, search, CSV and Telegram
+- **Security score** — 0-100 with grade and a prioritized to-do list (default password, Wi-Fi encryption, ARP, evil twins, honeypot, unknown devices, risky ports, router SMB/UPnP, alerts not set up); Security tab, dashboard card, `/security`, summary line, MQTT sensor. VNC (5900) added to the port probe
+- **House empty / occupied** messages and Home Assistant presence: a `device_tracker` per watched device, "Home Occupied" and "People Home" sensors
+- **Schedules** — up to 8 rules (days + time) to wake a device, scan, send the summary or mute alerts
+- Unit tests for the new parsers and rules (326 checks)
 - **Known vs. unknown devices** — new devices stay UNKNOWN until you approve them (row menu, bulk bar or `/approve` in Telegram); dashboard card, "unknown only" filter, daily-summary line, MQTT sensor, CSV column. Devices from before this update count as approved
 - **Telegram bot commands** — `/status`, `/who`, `/unknown`, `/approve`, `/scan`, `/net`, `/mute`, `/unmute`, `/help`; only your chat id is obeyed; old commands sent while the monitor was offline are ignored
 - **Mute** — pause routine Telegram alerts for a while (Telegram `/mute 2h`, System tab, or click the header pill to unmute); ARP, evil-twin and honeypot alerts always get through
@@ -20,11 +25,15 @@ All notable changes to NetMonitor PRO are documented here.
 - `ENABLE_OLED` flag to build without a display; all feature flags can be overridden with `-D` at build time
 
 ### Changed
+- **All state-changing endpoints are now POST + `X-NM` header** (was only the newest ones), closing the CSRF gap for reboot, forget-all, settings, Telegram test, etc. Read-only endpoints stay GET
+- "Rogue AP" tab is now "Security"
+- Home Assistant discovery messages are built from flash (saves ~1 KB RAM)
 - New delete endpoints (`/api/dev/delete`, `/api/svc/delete`, `/api/wifi/delete`) accept only POST with an `X-NM: 1` header, so other websites can't trigger them with your saved login
 - "Clear all" services and "Clear" event log now ask for confirmation
 - Tables scroll sideways inside their box on phones instead of widening the page
 
 ### Fixed
+- Sorting by name ignored names found by discovery
 - **Daily summary sent up to 4 times** (00, 05, 10, 15 past the hour): Telegram echoes the message back and the summary's reply was too big for the small TLS buffer, so a delivered summary looked failed and was retried. Now a retry only happens when the message provably didn't go out. This also makes the summary counters reset properly each day
 - Event log is loaded back at boot (it was written to flash but never read) and rolls over at 32 KB instead of growing until the flash is full; entries now include the date
 - Internet down/up: no more Telegram attempt while the internet is down; one message on recovery with the outage length. A single lost check no longer counts as an outage

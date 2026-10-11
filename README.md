@@ -17,12 +17,18 @@
 - Automatic fingerprinting: open ports, service detection (SSH, HTTP, SMB, MQTT, Chromecast, etc.)
 - **14,219-prefix vendor table** stored in flash — Apple, Samsung, Google, Raspberry Pi, GL.iNet and 160+ more, zero RAM cost
 - Reverse-DNS + router DHCP lease lookup for real device names (works with OpenWrt/GL.iNet on port 8080)
+- **Names devices announce themselves**: TVs, Chromecasts, AirPlay speakers, printers, HomeKit and ESPHome gear, Macs and NAS boxes are asked over mDNS (Bonjour) and UPnP for their friendly name and model, e.g. "Living Room TV · Chromecast Ultra". Runs in the background after each manual scan and every 6 h, or with **Find names**
 - Three-state display: 🟢 online / 🟠 idle (sleeping phone) / 🔴 offline
 
 ### ✅ Known vs. Unknown Devices
 - Every device you haven't approved is flagged **UNKNOWN**: a dashboard card counts them, the daily summary lists them, and new-device alerts include a one-tap `/approve <ip>`
 - Approve from the row menu, several at once with the bulk bar, or from Telegram (`/approve all`)
 - The first scan after install (or after Forget All) is your baseline and is approved automatically
+
+### 🛡️ Security Score
+- A score out of 100 (grade A–F) with a to-do list, worst first, each with a one-line fix
+- Checks: default dashboard password, your Wi-Fi's encryption (open / WEP / old WPA), ARP spoofing, evil twins, honeypot hits, unknown devices, Telnet / FTP / RDP / VNC / camera / MQTT ports, file sharing on the router, UPnP on the router, and whether alerts can reach you
+- Dashboard card, **Security** tab, `/security` in Telegram, a line in the daily summary, and a Home Assistant sensor
 
 ### 🌐 Internet Uptime & Latency
 - Checks the internet every 30 s and keeps **24 hours of history** (5-minute buckets) of latency and failed checks, kept across reboots
@@ -36,6 +42,8 @@
 - *Home / Away* panel on the dashboard and OLED
 - Idle state prevents false alerts when a phone's screen turns off between scans
 - "Who was home and for how long" in the daily summary
+- **House empty / occupied**: one Telegram message when the last watched device leaves ("House is EMPTY - last: Alex's phone, 08:12") and when someone comes back ("... arrived, house was empty for 3 h 10 min")
+- **Home Assistant**: every watched device becomes a `device_tracker` (home / not_home), plus "Home Occupied" and "People Home" sensors, for automations like lights off when everyone is out
 
 ### 🧠 Behavior Learning
 - Each device builds a **7-day × 24-hour activity pattern** stored in flash
@@ -62,6 +70,7 @@
 - **ARP spoofing detection** — flags IP/MAC conflicts that signal a MITM attack
 - **Rogue AP detection** — scans for unknown access points sharing your network name
 - **Web dashboard login** (HTTP Basic Auth) — every endpoint protected
+- **CSRF-safe**: everything that changes something (reboot, forget, settings...) only accepts POST with a custom header, so another website can't trigger it through your saved login
 - **OTA firmware updates always password-locked** — can never be left open
 - All secrets stored only in flash (`config.txt`), never compiled into the binary
 
@@ -75,6 +84,7 @@
 - Click any IP or MAC to copy it; keyboard shortcuts (`1`–`8` tabs, `/` search, `R` refresh, `T` theme, `?` help)
 - 128×64 OLED with 4 rotating pages: clock/network · device counts · internet status · who's home
 - MQTT publishing for Home Assistant / Node-RED integration
+- **Schedules** (System tab): up to 8 rules like "weekdays 07:00 wake the PC", "every day 03:00 scan the network", "Sunday 20:00 send the summary" or "22:00 mute alerts for 9 h"
 
 ### ⚡ Performance (ESP8266 NodeMCU)
 - ~25 KB free RAM at runtime
@@ -197,6 +207,7 @@ Message your bot (only your own chat id is obeyed; Telegram shows the command me
 | `/who` | Watched devices: home since / away for how long |
 | `/unknown` | Devices you haven't approved yet |
 | `/approve <ip \| name \| mac \| all>` | Mark devices as yours |
+| `/security` | Security score and the top things to fix |
 | `/scan` | Scan the network now and report when done |
 | `/net` | Internet uptime, latency and recent outages (24 h) |
 | `/mute [30m \| 2h]` | Pause routine alerts (default 1 h, max 24 h). ARP spoofing, evil twin and honeypot alerts still come through |
@@ -224,6 +235,7 @@ You'll receive alerts for:
 | `/behav.bin` | 7-day behavior patterns per device |
 | `/aps.txt` | Wi-Fi network history |
 | `/net.bin` | 24 h internet latency/uptime history and the last 8 outages |
+| `/sched.txt` | Your schedules |
 | `/chheat.bin` | Channel crowding heatmap |
 | `/events.log`, `/events.old` | Event log (honeypot, ARP, alerts, presence). Rolls over at 32 KB, so it never fills the flash |
 
