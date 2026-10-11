@@ -54,10 +54,13 @@
 - All secrets stored only in flash (`config.txt`), never compiled into the binary
 
 ### 🖥️ Dashboard & Display
-- Responsive dark-theme web UI (works on desktop and phone)
+- Responsive web UI (works on desktop and phone) with dark, light and auto (follow the system) themes
 - Tabs: Dashboard · Devices · WiFi · Rogue AP · Services · Honeypot · Events · System
 - Dashboard: Internet status, online count, who's home, alerts, recent activity feed
-- Devices table: sorted (watched → online → idle → offline), filter, hide-offline toggle, summary line
+- Devices table: sortable columns, filter, hide-offline toggle, summary line; your sort, filter and theme are remembered
+- Select several devices to watch, unwatch or forget them at once; a ··· menu on each row has probe, rename (inline), Wake-on-LAN, copy IP/MAC and forget
+- Remove single entries everywhere: devices, monitored services and Wi-Fi log networks. Deletes show an **Undo** toast for 6 s before they are applied
+- Click any IP or MAC to copy it; keyboard shortcuts (`1`–`8` tabs, `/` search, `R` refresh, `T` theme, `?` help)
 - 128×64 OLED with 4 rotating pages: clock/network · device counts · internet status · who's home
 - MQTT publishing for Home Assistant / Node-RED integration
 

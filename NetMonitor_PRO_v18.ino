@@ -2324,10 +2324,31 @@ const char index_html[] PROGMEM = R"rawliteral(
  .modal{position:fixed;inset:0;background:rgba(0,0,0,.78);display:none;align-items:center;justify-content:center;z-index:9;} .modal.show{display:flex;}
  .modal .box{background:var(--panel);border:1px solid var(--line);padding:16px;max-width:820px;width:95%;max-height:90vh;overflow:auto;box-shadow:0 0 24px rgba(0,255,156,.15);}
  .tag.BEHAVIOR{color:#c9f;} .tag.PORTS{color:var(--warn);} .tag.WIFI{color:#6cf;} .tag.SUMMARY{color:var(--dim);}
- .cap{display:inline-block;background:#07221a;border:1px solid var(--line);color:var(--fg);padding:1px 6px;margin:1px;font-size:10px;border-radius:3px;}
+ .cap{display:inline-block;background:var(--capbg);border:1px solid var(--line);color:var(--fg);padding:1px 6px;margin:1px;font-size:10px;border-radius:3px;}
+ :root{--cell:#0a1a14;--capbg:#07221a;--deep:#000;--logfg:#9fe;}
+ :root[data-theme=light]{--bg:#f3f6f5;--panel:#fff;--line:#d3dfda;--fg:#00774b;--dim:#5b707a;--warn:#cf2c2c;--amber:#a86400;--cell:#e5ede9;--capbg:#e4f4ec;--deep:#fbfdfc;--logfg:#24434a;}
+ :root[data-theme=light] body{background-image:none;} :root[data-theme=light] *{text-shadow:none!important;}
+ .log,.feed,input,canvas{background:var(--deep);} .log{color:var(--logfg);}
+ button.pill{background:none;cursor:pointer;font-family:inherit;} button.pill:hover{color:var(--fg);border-color:var(--fg);}
+ .tw{overflow-x:auto;-webkit-overflow-scrolling:touch;}
+ #toasts{position:fixed;right:14px;bottom:14px;display:flex;flex-direction:column;gap:8px;z-index:30;width:min(360px,calc(100vw - 28px));}
+ .toast{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--fg);padding:8px 10px;display:flex;gap:8px;align-items:center;box-shadow:0 6px 20px rgba(0,0,0,.45);animation:tin .18s ease-out;}
+ .toast.err{border-left-color:var(--warn);} .toast .msg{flex:1;word-break:break-word;} .toast .x{background:none;border:none;color:var(--dim);cursor:pointer;font-size:16px;line-height:1;padding:0 2px;}
+ @keyframes tin{from{transform:translateY(8px);opacity:0}to{transform:none;opacity:1}}
+ .bulk{display:none;position:sticky;top:0;z-index:5;background:var(--panel);border:1px solid var(--fg);padding:6px 10px;margin-top:8px;align-items:center;gap:6px;flex-wrap:wrap;} .bulk.show{display:flex;}
+ th.sort{cursor:pointer;user-select:none;white-space:nowrap;} th.sort:hover{color:var(--fg);} th .arr{color:var(--fg);margin-left:3px;}
+ input.ck{width:auto;margin:0;cursor:pointer;accent-color:var(--fg);} tr.sel td{background:rgba(0,255,156,.07);}
+ .copy{cursor:copy;} .copy:hover{text-decoration:underline dotted;}
+ input.inl{width:160px;padding:3px 5px;}
+ button.danger{color:var(--warn);} button.act.danger:hover{background:var(--warn);color:#fff;box-shadow:0 0 10px var(--warn);}
+ #rowMenu{position:fixed;display:none;z-index:25;background:var(--panel);border:1px solid var(--line);min-width:160px;box-shadow:0 8px 24px rgba(0,0,0,.5);}
+ #rowMenu.show{display:block;} #rowMenu button{display:block;width:100%;text-align:left;background:none;border:none;color:var(--fg);padding:8px 12px;font-family:inherit;font-size:11px;cursor:pointer;letter-spacing:1px;}
+ #rowMenu button:hover,#rowMenu button:focus{background:var(--fg);color:var(--bg);outline:none;} #rowMenu button.danger{color:var(--warn);} #rowMenu button.danger:hover{background:var(--warn);color:#fff;} #rowMenu hr{border:none;border-top:1px solid var(--line);margin:3px 0;}
+ kbd{border:1px solid var(--line);border-bottom-width:2px;padding:0 5px;border-radius:3px;font-family:inherit;font-size:11px;}
 </style></head><body>
 <header><h1>&#9741; NETMONITOR PRO<span style="font-size:11px;color:var(--dim)">v18</span></h1>
- <span class="pill" id="pillIp">--</span><span class="pill">netmonitor.local</span><span class="pill" id="pillClk">--:--:--</span></header>
+ <span class="pill" id="pillIp">--</span><span class="pill">netmonitor.local</span><span class="pill" id="pillClk">--:--:--</span>
+ <span style="flex:1"></span><button class="pill" id="thBtn" onclick="cycleTheme()" title="Theme (T)">theme</button><button class="pill" onclick="showHelp()" title="Keyboard shortcuts (?)">?</button></header>
 <div id="banner"></div>
 <nav>
  <button class="active" data-tab="dash" onclick="tab('dash',this)">Dashboard</button>
@@ -2374,7 +2395,7 @@ const char index_html[] PROGMEM = R"rawliteral(
   <h2>LAN Device Inventory</h2>
   <div class="panel">
    First:<input id="dStart" value="1" style="width:55px"> Last:<input id="dEnd" value="254" style="width:55px">
-   <button class="act" onclick="devScan()">Scan Network</button><button class="act" onclick="devForget()">Forget All</button><a href="/download/devices.csv" target="_blank"><button class="act">Export CSV</button></a>
+   <button class="act" id="btnScan" onclick="devScan()">Scan Network</button><button class="act danger" onclick="devForget()">Forget All</button><a href="/download/devices.csv" target="_blank"><button class="act">Export CSV</button></a>
    <div class="hint">Last scanned: <span id="devUpdated">never</span> <span id="devStat"></span></div>
   </div>
   <div class="panel">
@@ -2384,23 +2405,24 @@ const char index_html[] PROGMEM = R"rawliteral(
    <div class="hint">Auto-fingerprint on scan: <button class="act sm" onclick="setProbe(1)">ON</button><button class="act sm" onclick="setProbe(0)">OFF</button> <span id="probeState"></span></div>
   </div>
   <div id="whoHome" class="hint"></div>
-  <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">Filter: <input id="devFilter" placeholder="ip / mac / name / vendor" style="width:220px" oninput="renderDev(lastDevices)">
-   <label class="hint"><input type="checkbox" id="hideOff" style="width:auto" onchange="renderDev(lastDevices)"> hide offline</label><span id="devSum" class="sum"></span></div>
-  <table id="devTbl"><thead><tr><th>Name</th><th>IP</th><th>MAC</th><th>Vendor</th><th>Status</th><th>Capabilities</th><th></th></tr></thead><tbody></tbody></table>
+  <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">Filter: <input id="devFilter" placeholder="search ip, mac, name..." title="Shortcut: /" style="width:240px" oninput="store('filter',this.value);renderDev(lastDevices)">
+   <label class="hint"><input type="checkbox" id="hideOff" style="width:auto" onchange="store('hideOff',this.checked?1:0);renderDev(lastDevices)"> hide offline</label><span id="devSum" class="sum"></span></div>
+  <div class="bulk" id="bulk"><b id="bulkN">0</b> selected <button class="act sm" onclick="bulkWatch(1)">Watch</button><button class="act sm" onclick="bulkWatch(0)">Unwatch</button><button class="act sm danger" onclick="forgetDevs(Array.from(sel))">Forget</button><button class="act sm" onclick="selClear()">Clear selection</button></div>
+  <div class="tw"><table id="devTbl"><thead><tr><th><input type="checkbox" class="ck" id="selAll" title="Select all shown" onclick="selAllShown(this.checked)"></th><th class="sort" data-k="name" onclick="sortBy('name')">Name</th><th class="sort" data-k="ip" onclick="sortBy('ip')">IP</th><th class="sort" data-k="mac" onclick="sortBy('mac')">MAC</th><th class="sort" data-k="vendor" onclick="sortBy('vendor')">Vendor</th><th class="sort" data-k="status" onclick="sortBy('status')">Status</th><th>Capabilities</th><th></th></tr></thead><tbody></tbody></table></div>
  </section>
 
  <section class="tab" id="wifi">
   <h2>WiFi / Channel Analyzer</h2>
   <button class="act" onclick="wifiScan()">Scan Networks</button>
   <div id="chGraph"></div>
-  <table id="apTbl"><thead><tr><th>SSID</th><th>Ch</th><th>RSSI</th><th>Sec</th><th>Vendor</th><th>BSSID</th></tr></thead><tbody></tbody></table>
+  <div class="tw"><table id="apTbl"><thead><tr><th>SSID</th><th>Ch</th><th>RSSI</th><th>Sec</th><th>Vendor</th><th>BSSID</th></tr></thead><tbody></tbody></table></div>
   <h2 style="margin-top:24px">Wi-Fi Environment Log</h2>
   <div class="panel"><div class="hint">Listens to the air every <input id="envMin" value="10" style="width:45px"> min (0 = off) <button class="act sm" onclick="envSet()">Set</button>
    and remembers every network around you: new ones, ones that disappear, channel crowding per hour, and evil twins of your own network.
    2.4 GHz only (the ESP8266 can't hear 5 GHz).</div><div id="envBest" class="hint"></div></div>
   <h2>Channel crowding by hour of day</h2><div class="hint">Brighter = more networks on that channel at that hour (learned over time).</div><div id="envHeat"></div>
   <h2>Networks around you <span id="envCount" style="color:var(--dim)"></span></h2>
-  <table id="envTbl"><thead><tr><th>SSID</th><th>Ch</th><th>Signal</th><th>Sec</th><th>Vendor</th><th>First seen</th><th>Last seen</th><th></th></tr></thead><tbody></tbody></table>
+  <div class="tw"><table id="envTbl"><thead><tr><th>SSID</th><th>Ch</th><th>Signal</th><th>Sec</th><th>Vendor</th><th>First seen</th><th>Last seen</th><th></th></tr></thead><tbody></tbody></table></div>
  </section>
 
  <section class="tab" id="rogue">
@@ -2416,8 +2438,8 @@ const char index_html[] PROGMEM = R"rawliteral(
  <section class="tab" id="svc">
   <h2>Service / Uptime Monitor</h2>
   Host:<input id="sHost" placeholder="192.168.1.1" onkeydown="if(event.key==='Enter')svcAdd()"> Port:<input id="sPort" value="80" style="width:65px" onkeydown="if(event.key==='Enter')svcAdd()">
-  <button class="act" onclick="svcAdd()">Add</button><button class="act" onclick="svcClear()">Clear</button>
-  <table id="svcTbl"><thead><tr><th>Host</th><th>Port</th><th>Status</th><th>Latency</th></tr></thead><tbody></tbody></table>
+  <button class="act" onclick="svcAdd()">Add</button><button class="act danger" onclick="svcClear()">Clear all</button>
+  <div class="tw"><table id="svcTbl"><thead><tr><th>Host</th><th>Port</th><th>Status</th><th>Latency</th><th></th></tr></thead><tbody></tbody></table></div>
  </section>
 
  <section class="tab" id="hp">
@@ -2429,7 +2451,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 
  <section class="tab" id="events">
   <h2>Event Log</h2>
-  <button class="act" onclick="loadEvents()">Refresh</button><a href="/download/log" target="_blank"><button class="act">Download Log</button></a><button class="act" onclick="clearLog()">Clear</button>
+  <button class="act" onclick="loadEvents()">Refresh</button><a href="/download/log" target="_blank"><button class="act">Download Log</button></a><button class="act danger" onclick="clearLog()">Clear</button>
   <div class="log" id="evOut"></div>
  </section>
 
@@ -2463,9 +2485,53 @@ const char index_html[] PROGMEM = R"rawliteral(
 <div class="modal" id="bModal" onclick="if(event.target===this)this.classList.remove('show')"><div class="box">
  <h2 id="bTitle">Weekly pattern</h2><div id="bBody"></div>
  <button class="act" onclick="document.getElementById('bModal').classList.remove('show')">Close</button></div></div>
+<div id="toasts" aria-live="polite"></div>
+<div id="rowMenu" role="menu"></div>
 <script>
 let rssiHist=[];
-function log(m){let c=document.getElementById('console');c.innerHTML+='<span style="color:#466">['+new Date().toLocaleTimeString()+']</span> '+m+'<br>';c.scrollTop=c.scrollHeight;}
+function log(m,kind){let c=document.getElementById('console');c.innerHTML+='<span style="color:#466">['+new Date().toLocaleTimeString()+']</span> '+m+'<br>';c.scrollTop=c.scrollHeight;if(kind!=='quiet')toast(m.replace(/<[^>]*>/g,''),{err:kind==='err'});}
+function store(k,v){try{if(v===undefined)return localStorage.getItem('nm.'+k);localStorage.setItem('nm.'+k,v);}catch(e){return null;}}
+function postJ(u,data){return fetch(u,{method:'POST',headers:{'X-NM':'1'},body:new URLSearchParams(data),keepalive:true}).then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.json();});}
+function toast(m,o){o=o||{};let w=document.getElementById('toasts'),t=document.createElement('div');t.className='toast'+(o.err?' err':'');
+ let sp=document.createElement('span');sp.className='msg';sp.textContent=m;t.appendChild(sp);let close=()=>{if(t.parentNode)t.remove();};
+ if(o.undo){let b=document.createElement('button');b.className='act sm';b.textContent='Undo';b.onclick=()=>{o.undo();close();};t.appendChild(b);}
+ let x=document.createElement('button');x.className='x';x.title='Dismiss';x.innerHTML='&times;';x.onclick=close;t.appendChild(x);
+ w.appendChild(t);while(w.children.length>4)w.firstChild.remove();setTimeout(close,o.ms||(o.undo?6000:3500));return t;}
+// Deletes wait 6 s so they can be undone; anything still pending is sent when the page closes.
+let pending=[];
+function later(msg,apply,undo){let p={done:false},tm;p.run=()=>{if(p.done)return;p.done=true;clearTimeout(tm);pending=pending.filter(x=>x!==p);apply();};pending.push(p);tm=setTimeout(p.run,6000);
+ toast(msg,{ms:6000,undo:()=>{if(p.done)return;p.done=true;clearTimeout(tm);pending=pending.filter(x=>x!==p);undo();toast('Restored');}});}
+window.addEventListener('pagehide',()=>pending.slice().forEach(p=>p.run()));
+function copy(t){let ok=()=>toast('Copied '+t);let fb=()=>{let a=document.createElement('textarea');a.value=t;a.style.position='fixed';a.style.opacity='0';document.body.appendChild(a);a.select();try{document.execCommand('copy');ok();}catch(e){toast('Copy failed',{err:1});}a.remove();};
+ if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(t).then(ok,fb);else fb();}
+const THEMES=['dark','light','auto'];
+function applyTheme(t){let eff=t==='auto'?(window.matchMedia&&matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):t;document.documentElement.setAttribute('data-theme',eff);let b=document.getElementById('thBtn');if(b)b.textContent=(eff==='light'?'\u2600 ':'\u263E ')+t;}
+function cycleTheme(){let t=THEMES[(THEMES.indexOf(store('theme')||'dark')+1)%THEMES.length];store('theme',t);applyTheme(t);toast('Theme: '+t);}
+applyTheme(store('theme')||'dark');
+if(window.matchMedia)matchMedia('(prefers-color-scheme: light)').addEventListener('change',()=>applyTheme(store('theme')||'dark'));
+function fgCol(){return getComputedStyle(document.documentElement).getPropertyValue('--fg').trim()||'#00ff9c';}
+// Row action menu (one floating menu so it is never clipped by a scrolling table)
+function closeMenu(){let m=document.getElementById('rowMenu');m.classList.remove('show');m.innerHTML='';}
+function openMenu(ev,items){ev.stopPropagation();let m=document.getElementById('rowMenu');if(m.classList.contains('show')&&m.dataset.for===ev.currentTarget.dataset.id){closeMenu();return;}
+ m.innerHTML='';m.dataset.for=ev.currentTarget.dataset.id||'';items.forEach(it=>{if(it==='-'){m.appendChild(document.createElement('hr'));return;}let b=document.createElement('button');b.textContent=it[0];if(it[2])b.className='danger';b.setAttribute('role','menuitem');b.onclick=()=>{closeMenu();it[1]();};m.appendChild(b);});
+ m.classList.add('show');let r=ev.currentTarget.getBoundingClientRect(),mw=m.offsetWidth,mh=m.offsetHeight;
+ m.style.left=Math.max(8,Math.min(r.right-mw,innerWidth-mw-8))+'px';m.style.top=(r.bottom+mh+8>innerHeight?Math.max(8,r.top-mh-4):r.bottom+4)+'px';m.firstChild.focus();}
+document.addEventListener('click',e=>{if(!e.target.closest('#rowMenu'))closeMenu();});
+window.addEventListener('scroll',closeMenu,true);window.addEventListener('resize',closeMenu);
+// Keyboard shortcuts
+const TABS=['dash','dev','wifi','rogue','svc','hp','events','sys'];
+function showHelp(){document.getElementById('bTitle').textContent='Keyboard shortcuts';
+ let k=[['1 - 8','Switch tab'],['/','Search devices'],['R','Refresh this tab'],['T','Theme: dark / light / auto'],['Esc','Close menu or dialog'],['?','This help']];
+ document.getElementById('bBody').innerHTML='<table>'+k.map(x=>'<tr><td style="width:90px"><kbd>'+x[0]+'</kbd></td><td>'+x[1]+'</td></tr>').join('')+'</table><div class="hint">Tip: tick devices to watch, unwatch or forget several at once. Click an IP or MAC to copy it.</div>';
+ document.getElementById('bModal').classList.add('show');}
+function refreshTab(){if(curTab==='dev')devList();else if(curTab==='wifi')envLoad();else if(curTab==='events')loadEvents();else if(curTab==='svc')svcList();else{refresh();feed();}toast('Refreshed');}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeMenu();document.querySelectorAll('.modal.show').forEach(m=>m.classList.remove('show'));return;}
+ let t=e.target;if(e.ctrlKey||e.metaKey||e.altKey||(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable)))return;
+ if(e.key>='1'&&e.key<='8'){e.preventDefault();tab(TABS[+e.key-1]);}
+ else if(e.key==='/'){e.preventDefault();tab('dev');setTimeout(()=>{let f=document.getElementById('devFilter');f.focus();f.select();},0);}
+ else if(e.key==='r'||e.key==='R'){e.preventDefault();refreshTab();}
+ else if(e.key==='t'||e.key==='T'){e.preventDefault();cycleTheme();}
+ else if(e.key==='?'){e.preventDefault();showHelp();}});
 let curTab='dash';
 function showTab(id){let el=document.getElementById(id);if(!el)return;curTab=id;document.querySelectorAll('.tab').forEach(t=>t.classList.remove('show'));el.classList.add('show');document.querySelectorAll('nav button').forEach(x=>x.classList.remove('active'));let btn=document.querySelector('nav button[data-tab="'+id+'"]');if(btn)btn.classList.add('active');if(id==='events')loadEvents();if(id==='dev')devList();if(id==='wifi')envLoad();}
 function tab(id,b){if(location.hash!=='#'+id)location.hash=id;else showTab(id);}
@@ -2496,11 +2562,12 @@ function refresh(){getJ('/api/status?v='+curTab).then(d=>{
  let ms=document.getElementById('mqttState');if(ms)ms.textContent=d.mqttEn?(d.mqttOn?'(connected)':'(enabled, connecting...)'):'(off)';
  let rl=document.getElementById('rlinkState');if(rl)rl.textContent=d.rLink?'(on)':'(off)';
  let b=document.getElementById('banner');if(d.alarm){b.style.display='block';b.textContent='\u26A0 '+d.lastAlert;}else b.style.display='none';
- rssiHist.push(d.rssi);if(rssiHist.length>60)rssiHist.shift();spark('cRssi',rssiHist,'#00ff9c');
+ rssiHist.push(d.rssi);if(rssiHist.length>60)rssiHist.shift();spark('cRssi',rssiHist,fgCol());document.title=(d.alarm||d.arpAlert?'\u26A0 ':'')+'NetMonitor PRO';
 
 }).catch(()=>{});}
 
-function devScan(){let s=document.getElementById('dStart').value,e=document.getElementById('dEnd').value;document.getElementById('devStat').textContent='Scanning .'+s+'-.'+e+' (ARP sweep)...';log('Device scan...');getJ('/api/devscan?start='+s+'&end='+e).then(d=>{document.getElementById('devStat').textContent=' \u00b7 found '+d.devices.length+' device(s), resolving names...';renderDev(d.devices);presHdr(d);log('Scan done: '+d.devices.length+' devices. Resolving names...');let n=0;let t=setInterval(()=>{devList();if(++n>=15)clearInterval(t);},4000);});}
+function busy(id,on,txt){let b=document.getElementById(id);if(!b)return;if(on){b.dataset.t=b.textContent;b.textContent=txt;b.disabled=true;b.style.opacity=.6;}else{b.textContent=b.dataset.t||b.textContent;b.disabled=false;b.style.opacity='';}}
+function devScan(){let s=document.getElementById('dStart').value,e=document.getElementById('dEnd').value;document.getElementById('devStat').textContent='Scanning .'+s+'-.'+e+' (ARP sweep)...';log('Device scan...','quiet');busy('btnScan',1,'Scanning...');getJ('/api/devscan?start='+s+'&end='+e).finally(()=>busy('btnScan',0)).then(d=>{document.getElementById('devStat').textContent=' \u00b7 found '+d.devices.length+' device(s), resolving names...';renderDev(d.devices);presHdr(d);log('Scan done: '+d.devices.length+' devices. Resolving names...');let n=0;let t=setInterval(()=>{devList();if(++n>=15)clearInterval(t);},4000);});}
 function devList(){return getJ('/api/devlist').then(d=>{renderDev(d.devices);presHdr(d);people(d.devices);return d;});}
 function esc(t){return String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]);}
 function nmOf(x){return x.name||x.host||x.ip;}
@@ -2513,7 +2580,7 @@ function feed(){getJ('/api/events').then(d=>{let el=document.getElementById('fee
  el.innerHTML=d.events.slice(0,12).map(e=>{let p=e.split('|');return '<div><span class="t">'+esc(p[0])+'</span><span class="tag '+esc(p[1]||'')+'">'+esc(p[1]||'')+'</span>'+esc(p.slice(2).join('|'))+'</div>';}).join('');});}
 function behav(mac){getJ('/api/behav?mac='+encodeURIComponent(mac)).then(b=>{let d=lastDevices.find(x=>x.mac===mac)||{mac:mac,ip:''};
  document.getElementById('bTitle').textContent='Weekly pattern: '+nmOf(d);
- let days=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],order=[1,2,3,4,5,6,0],col=['#0a1a14','rgba(0,255,156,.22)','rgba(0,255,156,.5)','rgba(0,255,156,.9)'];
+ let days=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],order=[1,2,3,4,5,6,0],col=['var(--cell)','rgba(0,255,156,.22)','rgba(0,255,156,.5)','rgba(0,255,156,.9)'];
  let h='<div class="hint">'+(b.learn>0?('Still learning: '+b.learn+' day(s) to go. Unusual-activity alerts start after 7 days.'):('Learned. Brighter = more reliably online in that hour. Coming online in a dark area, or an always-on device going offline, is flagged.'+(b.aon>=150?' This device counts as <b>always on</b>.':'')))+'</div>';
  h+='<div class="heat" style="grid-template-columns:34px repeat(24,1fr)"><div></div>';for(let i=0;i<24;i++)h+='<div style="text-align:center">'+(i%3?'':i)+'</div>';
  order.forEach(dw=>{h+='<div>'+days[dw]+'</div>';for(let hr=0;hr<24;hr++){let sl=dw*24+hr,v=0;if(b.v){let by=parseInt(b.v.substr((sl>>2)*2,2),16);v=(by>>((sl&3)*2))&3;}
@@ -2523,15 +2590,19 @@ function behav(mac){getJ('/api/behav?mac='+encodeURIComponent(mac)).then(b=>{let
  document.getElementById('bBody').innerHTML=h;document.getElementById('bModal').classList.add('show');});}
 function envSet(){let m=document.getElementById('envMin').value;getJ('/api/envset?min='+m).then(()=>{log('Wi-Fi log: every '+m+' min');setTimeout(envLoad,6000);});}
 function trustAp(b,on){getJ('/api/wifitrust?bssid='+encodeURIComponent(b)+'&on='+on).then(()=>{log((on?'Trusted ':'Untrusted ')+b);envLoad();});}
-function envLoad(){getJ('/api/wifienv').then(e=>{let mx=1;e.heat.forEach(r=>r.forEach(v=>{if(v>mx)mx=v;}));
+let lastEnv=null,apHidden=new Set();
+function envForget(b){apHidden.add(b);envRender();let unhide=()=>{apHidden.delete(b);envRender();};
+ later('Forgot network '+b,()=>postJ('/api/wifi/delete',{bssids:b}).then(()=>envLoad()).then(()=>apHidden.delete(b)).catch(()=>{unhide();log('Forget failed','err');}),unhide);}
+function envLoad(){return getJ('/api/wifienv').then(e=>{lastEnv=e;envRender();});}
+function envRender(){let e=lastEnv;if(!e)return;{let mx=1;e.heat.forEach(r=>r.forEach(v=>{if(v>mx)mx=v;}));
  let h='<div class="heat" style="grid-template-columns:40px repeat(24,1fr)"><div></div>';for(let i=0;i<24;i++)h+='<div style="text-align:center">'+(i%3?'':i)+'</div>';
- for(let c=0;c<13;c++){h+='<div'+(c+1===e.cur?' style="color:var(--amber)"':'')+'>ch '+(c+1)+'</div>';for(let hr=0;hr<24;hr++){let v=e.heat[hr][c];h+='<div style="background:'+(v?'rgba(0,255,156,'+(0.12+0.85*v/mx).toFixed(2)+')':'#0a1a14')+'" title="ch '+(c+1)+' @ '+hr+':00 ~'+(v/4).toFixed(1)+' networks"></div>';}}
+ for(let c=0;c<13;c++){h+='<div'+(c+1===e.cur?' style="color:var(--amber)"':'')+'>ch '+(c+1)+'</div>';for(let hr=0;hr<24;hr++){let v=e.heat[hr][c];h+='<div style="background:'+(v?'rgba(0,255,156,'+(0.12+0.85*v/mx).toFixed(2)+')':'var(--cell)')+'" title="ch '+(c+1)+' @ '+hr+':00 ~'+(v/4).toFixed(1)+' networks"></div>';}}
  document.getElementById('envHeat').innerHTML=h+'</div>';
  document.getElementById('envBest').innerHTML=e.best?('Quietest of 1/6/11 over the whole day: <b class="ok">channel '+e.best+'</b> &middot; you are on channel '+e.cur+(e.best!==e.cur?' (consider switching the 2.4 GHz band in your router)':' (good choice)')):'Collecting data...';
- let now=Math.floor(Date.now()/1000),rows=e.aps.slice().sort((a,b)=>(b.twin-a.twin)||(b.home-a.home)||(b.rssi-a.rssi));document.getElementById('envCount').textContent='('+rows.length+')';
+ let now=Math.floor(Date.now()/1000),rows=e.aps.filter(a=>!apHidden.has(a.b)).sort((a,b)=>(b.twin-a.twin)||(b.home-a.home)||(b.rssi-a.rssi));document.getElementById('envCount').textContent='('+rows.length+')';
  document.querySelector('#envTbl tbody').innerHTML=rows.map(a=>{let fresh=a.first>100000&&now-a.first<86400,stale=a.last>100000&&now-a.last>3600;
   let st=a.home?'<span class="badge">YOURS</span>':(a.twin?(a.trusted?'<span class="badge">trusted</span> <button class="act sm" onclick="trustAp(\''+a.b+'\',0)">Untrust</button>':'<span class="badge bad">EVIL TWIN?</span> <button class="act sm" onclick="trustAp(\''+a.b+'\',1)">Trust</button>'):(fresh?'<span class="badge warn">NEW</span>':''));
-  return '<tr class="'+(a.twin&&!a.trusted?'flag':'')+(stale?' off':'')+'"><td>'+(a.ssid?esc(a.ssid):'<i class="dim">(hidden)</i>')+'</td><td>'+a.ch+'</td><td>'+(a.rssi?a.rssi+' dBm':'-')+'</td><td>'+a.enc+'</td><td>'+esc(a.vendor)+'</td><td>'+(a.first>100000?new Date(a.first*1000).toLocaleString():'-')+'</td><td>'+agoStr(a.last)+'</td><td style="white-space:nowrap">'+st+'</td></tr>';}).join('');});}
+  return '<tr class="'+(a.twin&&!a.trusted?'flag':'')+(stale?' off':'')+'"><td>'+(a.ssid?esc(a.ssid):'<i class="dim">(hidden)</i>')+'</td><td>'+a.ch+'</td><td>'+(a.rssi?a.rssi+' dBm':'-')+'</td><td>'+a.enc+'</td><td>'+esc(a.vendor)+'</td><td>'+(a.first>100000?new Date(a.first*1000).toLocaleString():'-')+'</td><td>'+agoStr(a.last)+'</td><td style="white-space:nowrap">'+st+(a.home?'':' <button class="act sm danger" title="Remove from the log (it comes back as NEW if it is still around)" onclick="envForget(\''+a.b+'\')">Forget</button>')+'</td></tr>';}).join('')||'<tr><td colspan="8" class="hint" style="padding:14px 7px">Nothing logged yet. Set a scan interval above.</td></tr>';}}
 function sumSet(on){let h=document.getElementById('sumHour').value;getJ('/api/sumset?on='+on+'&hour='+h).then(()=>{log('Daily summary '+(on?'ON at '+h+':00':'OFF'));document.getElementById('sumState').textContent=on?('(on, '+h+':00)'):'(off)';});}
 function sumPrev(){getJ('/api/sumnow').then(d=>{let o=document.getElementById('sumOut');o.style.display='block';o.textContent=d.text;});}
 function sumSend(){if(!confirm('Send the summary now? This starts a new 24 h period.'))return;getJ('/api/sumnow?send=1').then(d=>log(d.ok?'Summary sent to Telegram.':'Summary send failed (will retry in 5 min).'));}
@@ -2551,14 +2622,40 @@ function agoStr(ts){if(!ts||ts<100000)return '-';let s=Math.floor(Date.now()/100
 function presence(ts){if(!ts||ts<100000)return '<span class="dim">-</span>';let s=Math.floor(Date.now()/1000)-ts;return (s<600?'<span class="up">\u25CF online</span>':'<span class="down">\u25CB</span>')+' <span class="dim">'+agoStr(ts)+'</span>';}
 function capChips(s,ports){if(!s&&!ports)return '';let h=s?s.split(',').map(c=>'<span class="cap">'+c+'</span>').join(''):'';if(ports)h+='<div class="hint">ports: '+ports+'</div>';return h;}
 function ipNum(ip){return ip.split('.').reduce((a,b)=>a*256+(+b),0);}
-function renderDev(ds){lastDevices=ds;let f=(document.getElementById('devFilter').value||'').toLowerCase(),hide=document.getElementById('hideOff').checked;let tb=document.querySelector('#devTbl tbody');let on=ds.filter(d=>d.online).length,idl=ds.filter(d=>d.idle).length;document.getElementById('devSum').innerHTML='<span class="up">'+on+' online</span> &middot; <span class="new">'+idl+' idle</span> &middot; <span class="down">'+(ds.length-on-idl)+' offline</span> &middot; '+ds.filter(d=>d.watch).length+' watched';
- let rows=ds.slice().sort((a,b)=>(b.watch-a.watch)||((b.online*2+b.idle)-(a.online*2+a.idle))||(ipNum(a.ip)-ipNum(b.ip)));let h='';
- rows.forEach(d=>{let shown=d.name||d.host||'';let hay=(d.ip+' '+d.mac+' '+shown+' '+d.vendor).toLowerCase();if(f&&hay.indexOf(f)<0)return;if(hide&&!d.online&&!d.idle)return;
- let fresh=d.isNew&&d.first>100000&&(Math.floor(Date.now()/1000)-d.first<300);
- let nm=(d.watch?'<span class="up">&#9733;</span> ':'')+'<a class="nm" onclick="behav(\''+d.mac+'\')">'+(d.name?esc(d.name):(d.host?('<span class="ok">'+esc(d.host)+'</span>'):'<span class="dim">(unnamed)</span>'))+'</a>'+(d.unusual?'<span class="badge warn">UNUSUAL</span>':(d.learn>0?'<span class="badge lrn">learning '+d.learn+'d</span>':''));
+let sel=new Set(),hidden=new Set(),shownMacs=[],editing=null,sortKey=store('sort')||'',sortDir=+(store('sortDir')||1);
+const SORTS={name:d=>(d.name||d.host||'\uffff').toLowerCase(),ip:d=>ipNum(d.ip),mac:d=>d.mac,vendor:d=>(d.vendor||'').toLowerCase(),status:d=>-(d.online*2+d.idle)};
+function sortBy(k){if(sortKey===k){if(sortDir===1)sortDir=-1;else{sortKey='';sortDir=1;}}else{sortKey=k;sortDir=1;}store('sort',sortKey);store('sortDir',sortDir);renderDev(lastDevices);}
+function devByMac(m){return lastDevices.find(x=>x.mac===m)||{mac:m,ip:m};}
+function tog(m,on){if(on)sel.add(m);else sel.delete(m);renderDev(lastDevices);}
+function selAllShown(on){shownMacs.forEach(m=>on?sel.add(m):sel.delete(m));renderDev(lastDevices);}
+function selClear(){sel.clear();renderDev(lastDevices);}
+function bulkWatch(on){let macs=Array.from(sel);if(!macs.length)return;Promise.all(macs.map(m=>getJ('/api/devwatch?mac='+encodeURIComponent(m)+'&on='+on))).then(()=>{log((on?'Watching ':'Stopped watching ')+macs.length+' device(s)');sel.clear();devList();}).catch(()=>log('Watch update failed','err'));}
+function forgetDevs(macs){if(!macs.length)return;macs.forEach(m=>{hidden.add(m);sel.delete(m);});renderDev(lastDevices);
+ let label=macs.length===1?nmOf(devByMac(macs[0])):macs.length+' devices',unhide=()=>{macs.forEach(m=>hidden.delete(m));renderDev(lastDevices);};
+ later('Forgot '+label,()=>postJ('/api/dev/delete',{macs:macs.join(',')}).then(r=>{log('Forgot '+r.removed+' device(s)','quiet');return devList();}).then(()=>macs.forEach(m=>hidden.delete(m))).catch(()=>{unhide();log('Forget failed','err');}),unhide);}
+function devMenu(ev,mac){let d=devByMac(mac);openMenu(ev,[['Probe ports',()=>probe(d.ip)],['Rename',()=>rename(mac)],['Wake (WoL)',()=>wol(mac)],['Weekly pattern',()=>behav(mac)],'-',['Copy IP',()=>copy(d.ip)],['Copy MAC',()=>copy(mac)],'-',['Forget device',()=>forgetDevs([mac]),1]]);}
+function renderDev(ds){lastDevices=ds;let re=document.getElementById('ren');if(editing&&re&&document.activeElement===re)return;   // don't wipe an open rename box
+ let f=(document.getElementById('devFilter').value||'').toLowerCase(),hide=document.getElementById('hideOff').checked;let tb=document.querySelector('#devTbl tbody');
+ ds=ds.filter(d=>!hidden.has(d.mac));let known=new Set(ds.map(d=>d.mac));sel.forEach(m=>{if(!known.has(m))sel.delete(m);});
+ let on=ds.filter(d=>d.online).length,idl=ds.filter(d=>d.idle).length;document.getElementById('devSum').innerHTML='<span class="up">'+on+' online</span> &middot; <span class="new">'+idl+' idle</span> &middot; <span class="down">'+(ds.length-on-idl)+' offline</span> &middot; '+ds.filter(d=>d.watch).length+' watched';
+ let cmp=sortKey?((a,b)=>{let x=SORTS[sortKey](a),y=SORTS[sortKey](b);return (x<y?-1:x>y?1:0)*sortDir||(ipNum(a.ip)-ipNum(b.ip));}):((a,b)=>(b.watch-a.watch)||((b.online*2+b.idle)-(a.online*2+a.idle))||(ipNum(a.ip)-ipNum(b.ip)));
+ let rows=ds.slice().sort(cmp);let h='';shownMacs=[];
+ rows.forEach(d=>{let shown=d.name||d.host||'';let hay=(d.ip+' '+d.mac+' '+shown+' '+d.vendor).toLowerCase();if(f&&hay.indexOf(f)<0)return;if(hide&&!d.online&&!d.idle)return;shownMacs.push(d.mac);
+ let fresh=d.isNew&&d.first>100000&&(Math.floor(Date.now()/1000)-d.first<300),isSel=sel.has(d.mac);
+ let nm=editing===d.mac?'<input id="ren" class="inl" maxlength="40" value="'+esc(d.name||'')+'" placeholder="'+esc(d.host||'name')+'" onkeydown="if(event.key===\'Enter\'){event.preventDefault();renSave();}else if(event.key===\'Escape\'){event.stopPropagation();renCancel();}" onblur="renSave()">'
+  :(d.watch?'<span class="up">&#9733;</span> ':'')+'<a class="nm" onclick="behav(\''+d.mac+'\')" title="Weekly pattern">'+(d.name?esc(d.name):(d.host?('<span class="ok">'+esc(d.host)+'</span>'):'<span class="dim">(unnamed)</span>'))+'</a>'+(d.unusual?'<span class="badge warn">UNUSUAL</span>':(d.learn>0?'<span class="badge lrn">learning '+d.learn+'d</span>':''));
  let st=d.online?('<span class="dot on"></span><span class="up">online</span> <span class="dim">'+agoStr(d.last)+'</span>'):d.idle?('<span class="dot idle"></span><span class="new">idle</span> <span class="dim">seen '+agoStr(d.last)+'</span>'):('<span class="dot off"></span><span class="down">'+(d.watch?'away':'offline')+'</span> <span class="dim">'+agoStr(d.last)+'</span>');
- h+='<tr class="'+(fresh?'new':'')+(d.online||d.idle?'':' off')+'"><td>'+nm+'</td><td>'+d.ip+'</td><td>'+d.mac+'</td><td>'+esc(d.vendor)+(fresh?' <b>NEW</b>':'')+'</td><td style="white-space:nowrap">'+st+'</td><td id="cap_'+d.ip.replace(/\./g,'_')+'">'+capChips(d.caps,d.ports)+'</td><td style="white-space:nowrap"><button class="act sm" onclick="probe(\''+d.ip+'\')">Probe</button> <button class="act sm" onclick="rename(\''+d.mac+'\')">Rename</button> <button class="act sm" onclick="wol(\''+d.mac+'\')">Wake</button> <button class="act sm" onclick="watch(\''+d.mac+'\','+(d.watch?0:1)+')">'+(d.watch?'Unwatch':'Watch')+'</button></td></tr>';});tb.innerHTML=h;}
-function rename(mac){let n=prompt('Name for '+mac+':');if(n===null)return;getJ('/api/devname?mac='+encodeURIComponent(mac)+'&name='+encodeURIComponent(n)).then(()=>{log('Renamed '+mac);devList();});}
+ h+='<tr class="'+(fresh?'new':'')+(d.online||d.idle?'':' off')+(isSel?' sel':'')+'"><td><input type="checkbox" class="ck" aria-label="Select" '+(isSel?'checked ':'')+'onclick="tog(\''+d.mac+'\',this.checked)"></td><td>'+nm+'</td><td class="copy" title="Click to copy" onclick="copy(\''+d.ip+'\')">'+d.ip+'</td><td class="copy" title="Click to copy" onclick="copy(\''+d.mac+'\')">'+d.mac+'</td><td>'+esc(d.vendor)+(fresh?' <b>NEW</b>':'')+'</td><td style="white-space:nowrap">'+st+'</td><td id="cap_'+d.ip.replace(/\./g,'_')+'">'+capChips(d.caps,d.ports)+'</td><td style="white-space:nowrap"><button class="act sm" onclick="watch(\''+d.mac+'\','+(d.watch?0:1)+')">'+(d.watch?'Unwatch':'Watch')+'</button> <button class="act sm" data-id="'+d.mac+'" title="More actions" aria-haspopup="menu" onclick="devMenu(event,\''+d.mac+'\')">&middot;&middot;&middot;</button></td></tr>';});
+ if(!h)h='<tr><td colspan="8" class="hint" style="padding:14px 7px">'+(ds.length?'No devices match the filter.':'No devices yet. Press <b>Scan Network</b> to find everything on your LAN.')+'</td></tr>';
+ tb.innerHTML=h;
+ document.querySelectorAll('#devTbl th.sort').forEach(th=>{let a=th.querySelector('.arr');if(a)a.remove();if(th.dataset.k===sortKey){let s=document.createElement('span');s.className='arr';s.textContent=sortDir===1?'\u25B2':'\u25BC';th.appendChild(s);}});
+ let sa=document.getElementById('selAll'),nSel=shownMacs.filter(m=>sel.has(m)).length;sa.checked=nSel>0&&nSel===shownMacs.length;sa.indeterminate=nSel>0&&nSel<shownMacs.length;
+ document.getElementById('bulkN').textContent=sel.size;document.getElementById('bulk').classList.toggle('show',sel.size>0);}
+function rename(mac){editing=mac;let re=document.getElementById('ren');if(re)re.blur();renderDev(lastDevices);let i=document.getElementById('ren');if(i){i.focus();i.select();}}
+function renSave(){if(!editing)return;let mac=editing,i=document.getElementById('ren'),v=i?i.value.trim():'';editing=null;let d=devByMac(mac);
+ if(i&&v!==(d.name||'')){d.name=v;getJ('/api/devname?mac='+encodeURIComponent(mac)+'&name='+encodeURIComponent(v)).then(()=>{log(v?('Renamed to '+v):'Name cleared');devList();}).catch(()=>log('Rename failed','err'));}
+ renderDev(lastDevices);}
+function renCancel(){editing=null;renderDev(lastDevices);}
 function wol(mac){getJ('/api/wol?mac='+encodeURIComponent(mac)).then(d=>log(d.ok?('Wake packet sent to '+mac):('WoL error: '+(d.error||'?'))));}
 function setProbe(on){getJ('/api/autoprobe?on='+on).then(()=>{log('Auto-fingerprint '+(on?'ON':'OFF'));document.getElementById('probeState').textContent=on?'ON':'OFF';});}
 function probe(ip){let cell=document.getElementById('cap_'+ip.replace(/\./g,'_'));cell.textContent='...';getJ('/api/devprobe?ip='+ip).then(d=>{if(!d.caps.length&&!d.ports.length){cell.innerHTML='<span class="dim">no open ports</span>';return;}let h=d.caps.map(c=>'<span class="cap">'+c+'</span>').join('');h+='<div class="hint">ports: '+d.ports.join(', ')+'</div>';cell.innerHTML=h;log(ip+': '+d.caps.join(', '));});}
@@ -2567,12 +2664,18 @@ function wifiScan(){log('Scanning WiFi...');getJ('/api/wifiscan').then(d=>{let t
 function setHome(){getJ('/api/rogue/sethome').then(d=>{log('Baseline: '+d.ssid);refresh();});}
 function rogueScan(){log('Hunting evil twins...');getJ('/api/rogue').then(d=>{if(!d.home){document.getElementById('rogueOut').innerHTML='<p class="hint">Set baseline first.</p>';return;}let o='<p>Baseline: <b>'+d.home+'</b></p>';if(!d.impostors.length)o+='<p class="ok">&#10003; No impostors.</p>';else{o+='<p class="alert">&#9888; '+d.impostors.length+' EVIL TWIN(S)</p><table><thead><tr><th>SSID</th><th>BSSID</th><th>Ch</th><th>RSSI</th></tr></thead><tbody>';d.impostors.forEach(a=>o+='<tr class="flag"><td>'+a.ssid+'</td><td>'+a.bssid+'</td><td>'+a.ch+'</td><td>'+a.rssi+'</td></tr>');o+='</tbody></table>';}document.getElementById('rogueOut').innerHTML=o;});}
 function svcAdd(){let h=document.getElementById('sHost').value,p=document.getElementById('sPort').value;if(!h)return;getJ('/api/svc/add?host='+encodeURIComponent(h)+'&port='+p).then(d=>{if(d.full){log('Service list is FULL (16 max) - remove one first.');}else{log('Added '+h);}svcList();});}
-function svcClear(){getJ('/api/svc/clear').then(svcList);}
-function svcList(){getJ('/api/svc/list').then(d=>{let tb=document.querySelector('#svcTbl tbody');tb.innerHTML='';d.svc.forEach(s=>tb.innerHTML+='<tr><td>'+s.host+'</td><td>'+s.port+'</td><td class="'+(s.state==1?'up':'down')+'">'+(s.state==1?'UP':(s.state==0?'DOWN':'...'))+'</td><td>'+(s.ms>=0?s.ms+' ms':'-')+'</td></tr>');});}
+function svcClear(){if(!confirm('Remove all monitored services?'))return;getJ('/api/svc/clear').then(()=>{log('All services removed');svcList();});}
+let lastSvc=[],svcHidden=new Set();
+function svcKey(s){return s.host+':'+s.port;}
+function svcRender(){let tb=document.querySelector('#svcTbl tbody');let rows=lastSvc.map((s,i)=>[s,i]).filter(x=>!svcHidden.has(svcKey(x[0])));
+ tb.innerHTML=rows.length?rows.map(([s,i])=>'<tr><td class="copy" title="Click to copy" onclick="copy(lastSvc['+i+'].host)">'+esc(s.host)+'</td><td>'+s.port+'</td><td class="'+(s.state==1?'up':'down')+'">'+(s.state==1?'UP':(s.state==0?'DOWN':'...'))+'</td><td>'+(s.ms>=0?s.ms+' ms':'-')+'</td><td style="text-align:right"><button class="act sm danger" onclick="svcDel('+i+')">Remove</button></td></tr>').join(''):'<tr><td colspan="5" class="hint" style="padding:14px 7px">No services yet. Add a host and port above to watch it.</td></tr>';}
+function svcList(){return getJ('/api/svc/list').then(d=>{lastSvc=d.svc;svcRender();});}
+function svcDel(i){let s=lastSvc[i];if(!s)return;let k=svcKey(s);svcHidden.add(k);svcRender();
+ later('Removed '+k,()=>postJ('/api/svc/delete',{host:s.host,port:s.port}).then(()=>svcList()).then(()=>svcHidden.delete(k)).catch(()=>{svcHidden.delete(k);svcRender();log('Remove failed','err');}),()=>{svcHidden.delete(k);svcRender();});}
 function hpSet(s){let p=document.getElementById('hpPort').value;getJ('/api/honeypot?state='+s+'&port='+p).then(()=>{log('Honeypot '+s);refresh();});}
 
 function loadEvents(){getJ('/api/events').then(d=>document.getElementById('evOut').textContent=d.events.length?d.events.join('\n'):'(no events)');}
-function clearLog(){getJ('/api/log/clear').then(()=>{log('Cleared');loadEvents();});}
+function clearLog(){if(!confirm('Clear the event log?'))return;getJ('/api/log/clear').then(()=>{log('Event log cleared');loadEvents();});}
 function oledSend(){let t=document.getElementById('oledTxt').value;getJ('/api/oled?text='+encodeURIComponent(t)).then(()=>log('OLED set'));}
 function led(s){getJ('/api/led?state='+s).then(()=>log('LED '+s));}
 function setTz(){let h=document.getElementById('tz').value;getJ('/api/tz?h='+h).then(()=>log('TZ set'));}
@@ -2583,7 +2686,8 @@ function mqttSave(en){let h=document.getElementById('mqHost').value,p=document.g
 function reboot(){if(confirm('Reboot?'))getJ('/api/reboot').then(()=>log('Rebooting'));}
 setInterval(refresh,2000);
 setInterval(()=>{if(document.getElementById('svc').classList.contains('show'))svcList();},4000);
-window.onload=()=>{showTab((location.hash||'#dash').slice(1));refresh();devList();feed();log('NetMonitor PRO online.');};
+window.onload=()=>{let f=store('filter');if(f)document.getElementById('devFilter').value=f;document.getElementById('hideOff').checked=store('hideOff')==='1';
+ showTab((location.hash||'#dash').slice(1));refresh();devList();feed();log('NetMonitor PRO online.','quiet');};
 </script></body></html>
 )rawliteral";
 
@@ -2592,6 +2696,14 @@ window.onload=()=>{showTab((location.hash||'#dash').slice(1));refresh();devList(
 // ================================================================
 int devCountUsed() { int n = 0; for (int i = 0; i < MAX_DEV; i++) if (devices[i].used) n++; return n; }
 
+// Delete endpoints accept only POST with an "X-NM: 1" header. A browser can't add a custom
+// header to a cross-site request without a CORS preflight, which this server never approves,
+// so another web page can't fire them using your saved dashboard login (CSRF).
+bool apiPost() {
+    if (server.method() == HTTP_POST && server.header("X-NM") == "1") return true;
+    server.send(405, "application/json", "{\"ok\":false,\"error\":\"POST with X-NM header required\"}");
+    return false;
+}
 bool webAuth() {
     if (strlen(WEB_PASS) == 0) return true;
     if (server.authenticate(WEB_USER, WEB_PASS)) return true;
@@ -2653,6 +2765,23 @@ void handleDevForget() {
     LittleFS.remove("/devices.txt"); LittleFS.remove("/behav.bin");
     baselineScan = true; baselineNew = 0;
     server.send(200, "application/json", "{\"ok\":true}");
+}
+// Forget selected devices: macs=AA:BB:..,CC:DD:.. They come back as new if seen again.
+void handleDevDelete() {
+    String macs = server.arg("macs") + ","; int removed = 0, p = 0;
+    while (p < (int)macs.length()) {
+        int c = macs.indexOf(',', p); String mac = macs.substring(p, c); mac.trim(); p = c + 1;
+        if (mac.length() != 17) continue;
+        for (int i = 0; i < MAX_DEV; i++) if (devices[i].used && devices[i].mac.equalsIgnoreCase(mac)) {
+            logEvent("DEVICE", String(F("Forgot ")) + devLabel(devices[i]) + " (" + devices[i].mac + ")");
+            Dev& d = devices[i]; d.used = false; d.mac = ""; d.ip = ""; d.vendor = ""; d.name = ""; d.host = ""; d.caps = ""; d.ports = "";
+            d.watch = false; d.away = false; d.alertPending = false;
+            resetBehav(i); learnFrom[i] = 0; removed++;
+            break;
+        }
+    }
+    if (removed) { saveDevices(); saveBehav(); }
+    server.send(200, "application/json", String(F("{\"ok\":true,\"removed\":")) + String(removed) + "}");
 }
 void handleDevWatch() {
     String mac = server.arg("mac"); bool on = server.arg("on") == "1";
@@ -3008,6 +3137,18 @@ void handleWifiTrust() {
     }
     server.send(200, "application/json", "{\"ok\":true}");
 }
+// Forget Wi-Fi log entries: bssids=AA:BB:..,.. (also drops them from the trusted list)
+void handleWifiDelete() {
+    String list = server.arg("bssids") + ","; list.toUpperCase(); int removed = 0, p = 0;
+    while (p < (int)list.length()) {
+        int c = list.indexOf(',', p); String b = list.substring(p, c); b.trim(); p = c + 1;
+        if (b.length() != 17) continue;
+        for (int a = 0; a < MAX_AP; a++) if (aps[a].used && bssStr(aps[a].b).equalsIgnoreCase(b)) { aps[a].used = false; aps[a].ssid = ""; removed++; break; }
+        trustB.replace(b + ",", "");
+    }
+    if (removed) { saveAps(); saveConfig(); logEvent("WIFI", String(F("Forgot ")) + String(removed) + F(" network(s) from the log")); }
+    server.send(200, "application/json", String(F("{\"ok\":true,\"removed\":")) + String(removed) + "}");
+}
 void handleSumSet() {
     if (server.hasArg("on")) sumOn = server.arg("on") == "1";
     if (server.hasArg("hour")) { int h = server.arg("hour").toInt(); if (h >= 0 && h <= 23) sumHour = h; }
@@ -3058,6 +3199,14 @@ void handleSvcAdd() { String host = server.arg("host"); int port = server.arg("p
     if (host.length() && port > 0) for (int i = 0; i < MAX_SVC; i++) if (!services[i].used) { services[i].used = true; services[i].host = host; services[i].port = port; services[i].state = -1; services[i].ms = -1; added = true; break; }
     saveConfig(); lastSvcCheck = 0;
     server.send(200, "application/json", added ? "{\"ok\":true}" : "{\"ok\":false,\"full\":true}"); }
+void handleSvcDelete() {
+    String host = server.arg("host"); int port = server.arg("port").toInt(); bool removed = false;
+    for (int i = 0; i < MAX_SVC; i++) if (services[i].used && services[i].port == port && services[i].host == host) {
+        services[i].used = false; services[i].host = ""; removed = true; break;
+    }
+    if (removed) saveConfig();
+    server.send(200, "application/json", removed ? "{\"ok\":true}" : "{\"ok\":false}");
+}
 void handleSvcClear() { for (int i = 0; i < MAX_SVC; i++) services[i].used = false; saveConfig(); server.send(200, "application/json", "{\"ok\":true}"); }
 void handleSvcList() { String j = "{\"svc\":["; bool first = true;
     for (int i = 0; i < MAX_SVC; i++) { if (!services[i].used) continue; if (!first) j += ","; first = false;
@@ -3152,6 +3301,9 @@ void setup() {
     server.on("/api/devforget", [](){ if (!webAuth()) return; handleDevForget(); });
     server.on("/api/devname", [](){ if (!webAuth()) return; handleDevName(); });
     server.on("/api/devwatch", [](){ if (!webAuth()) return; handleDevWatch(); });
+    server.on("/api/dev/delete", [](){ if (!webAuth() || !apiPost()) return; handleDevDelete(); });
+    server.on("/api/svc/delete", [](){ if (!webAuth() || !apiPost()) return; handleSvcDelete(); });
+    server.on("/api/wifi/delete", [](){ if (!webAuth() || !apiPost()) return; handleWifiDelete(); });
     server.on("/api/awaymin", [](){ if (!webAuth()) return; handleAwayMin(); });
     server.on("/api/behav", [](){ if (!webAuth()) return; handleBehav(); });
     server.on("/api/wifienv", [](){ if (!webAuth()) return; handleWifiEnv(); });
@@ -3209,6 +3361,7 @@ void setup() {
     server.on("/api/led", [](){ if (!webAuth()) return; handleLed(); });
     server.on("/api/tz", [](){ if (!webAuth()) return; handleTz(); });
     server.on("/api/reboot", [](){ if (!webAuth()) return; handleReboot(); });
+    server.collectHeaders("X-NM");   // read by apiPost()
     server.onNotFound([]() { server.send(404, "text/plain", "Not Found"); });
 
     server.begin(); MDNS.addService("http", "tcp", 80);

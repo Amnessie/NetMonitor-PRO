@@ -4,7 +4,29 @@ All notable changes to NetMonitor PRO are documented here.
 
 ---
 
-## v18 — October 2026 (current)
+## Unreleased
+
+### Added
+- **Remove single entries** — forget one device (or several at once), remove one monitored service, forget one network from the Wi-Fi log. Every delete shows an Undo toast for 6 s
+- **Multi-select on the Devices tab** — tick devices, then Watch / Unwatch / Forget them together; select-all applies to the rows the filter shows
+- **Sortable device columns** (name, IP, MAC, vendor, status) and a per-row `···` action menu: probe, inline rename, Wake-on-LAN, weekly pattern, copy IP/MAC, forget
+- **Toast notifications** for every action, click-to-copy IPs and MACs, empty-state hints, a busy state on Scan Network
+- **Light / dark / auto theme** and **keyboard shortcuts** (`1`–`8`, `/`, `R`, `T`, `?`, `Esc`); theme, sort, filter and hide-offline are remembered in the browser
+- **CI** — GitHub Actions compiles the sketch for every feature-flag combination and runs PC unit tests (`tests/run_tests.sh`) on each pull request
+- `ENABLE_OLED` flag to build without a display; all feature flags can be overridden with `-D` at build time
+
+### Changed
+- New delete endpoints (`/api/dev/delete`, `/api/svc/delete`, `/api/wifi/delete`) accept only POST with an `X-NM: 1` header, so other websites can't trigger them with your saved login
+- "Clear all" services and "Clear" event log now ask for confirmation
+- Tables scroll sideways inside their box on phones instead of widening the page
+
+### Fixed
+- README OLED wiring now matches the sketch (SDA → D6/GPIO12, SCL → D5/GPIO14)
+- Honeypot uses `WiFiServer::accept()` (the deprecated `available()` was the only compiler warning)
+
+---
+
+## v18 — October 2026
 
 ### Added
 - **Behavior learning** — 7-day × 24-hour activity pattern per device stored in flash; unusual-hour and always-on-device-offline alerts after the learning period
