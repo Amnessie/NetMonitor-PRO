@@ -15,8 +15,8 @@
 ### 🔍 Device Discovery
 - ARP sweep finds every device on your subnet, including silent ones
 - Automatic fingerprinting: open ports, service detection (SSH, HTTP, SMB, MQTT, Chromecast, etc.)
-- **14,219-prefix vendor table** stored in flash — Apple, Samsung, Google, Raspberry Pi, GL.iNet and 160+ more, zero RAM cost
-- Reverse-DNS + router DHCP lease lookup for real device names (works with OpenWrt/GL.iNet on port 8080)
+- **14,219-prefix vendor table** stored in flash — Apple, Samsung, Google, Raspberry Pi and 160+ more, zero RAM cost
+- Reverse-DNS + router DHCP lease lookup for real device names (works with OpenWrt on port 8080)
 - **Names devices announce themselves**: TVs, Chromecasts, AirPlay speakers, printers, HomeKit and ESPHome gear, Macs and NAS boxes are asked over mDNS (Bonjour) and UPnP for their friendly name and model, e.g. "Living Room TV · Chromecast Ultra". Runs in the background after each manual scan and every 6 h, or with **Find names**
 - Three-state display: 🟢 online / 🟠 idle (sleeping phone) / 🔴 offline
 
