@@ -4,43 +4,54 @@ All notable changes to NetMonitor PRO are documented here.
 
 ---
 
-## Unreleased
-
-### Added
-- **Device names from the devices themselves** — background mDNS (Cast, AirPlay, RAOP, IPP, HomeKit, device-info, Spotify Connect, ESPHome, workstation) and UPnP/SSDP discovery fills in a friendly name and model per device; "Find names" button; shown in the table, search, CSV and Telegram
-- **Security score** — 0-100 with grade and a prioritized to-do list (default password, Wi-Fi encryption, ARP, evil twins, honeypot, unknown devices, risky ports, router SMB/UPnP, alerts not set up); Security tab, dashboard card, `/security`, summary line, MQTT sensor. VNC (5900) added to the port probe
-- **House empty / occupied** messages and Home Assistant presence: a `device_tracker` per watched device, "Home Occupied" and "People Home" sensors
-- **Schedules** — up to 8 rules (days + time) to wake a device, scan, send the summary or mute alerts
-- Unit tests for the new parsers and rules (326 checks)
-- **Known vs. unknown devices** — new devices stay UNKNOWN until you approve them (row menu, bulk bar or `/approve` in Telegram); dashboard card, "unknown only" filter, daily-summary line, MQTT sensor, CSV column. Devices from before this update count as approved
-- **Telegram bot commands** — `/status`, `/who`, `/unknown`, `/approve`, `/scan`, `/net`, `/mute`, `/unmute`, `/help`; only your chat id is obeyed; old commands sent while the monitor was offline are ignored
-- **Mute** — pause routine Telegram alerts for a while (Telegram `/mute 2h`, System tab, or click the header pill to unmute); ARP, evil-twin and honeypot alerts always get through
-- **Internet history** — 24 h latency and uptime chart on the dashboard, outage list with durations, uptime in the daily summary and `/net`, latency sensor in Home Assistant; saved hourly so it survives reboots
-- **Remove single entries** — forget one device (or several at once), remove one monitored service, forget one network from the Wi-Fi log. Every delete shows an Undo toast for 6 s
-- **Multi-select on the Devices tab** — tick devices, then Watch / Unwatch / Forget them together; select-all applies to the rows the filter shows
-- **Sortable device columns** (name, IP, MAC, vendor, status) and a per-row `···` action menu: probe, inline rename, Wake-on-LAN, weekly pattern, copy IP/MAC, forget
-- **Toast notifications** for every action, click-to-copy IPs and MACs, empty-state hints, a busy state on Scan Network
-- **Light / dark / auto theme** and **keyboard shortcuts** (`1`–`8`, `/`, `R`, `T`, `?`, `Esc`); theme, sort, filter and hide-offline are remembered in the browser
-- **CI** — GitHub Actions compiles the sketch for every feature-flag combination and runs PC unit tests (`tests/run_tests.sh`) on each pull request
-- `ENABLE_OLED` flag to build without a display; all feature flags can be overridden with `-D` at build time
+## 2026-12-22 — the Discord version is now the public version
 
 ### Changed
-- **Vendor table rebuilt from the IEEE's own public list** (it came via Nmap before): 15,360 prefixes instead of 14,219, and 26 wrong matches removed (e.g. Vivotek cameras shown as vivo phones)
-- **All state-changing endpoints are now POST + `X-NM` header** (was only the newest ones), closing the CSRF gap for reboot, forget-all, settings, Telegram test, etc. Read-only endpoints stay GET
-- "Rogue AP" tab is now "Security"
-- Home Assistant discovery messages are built from flash (saves ~1 KB RAM)
-- New delete endpoints (`/api/dev/delete`, `/api/svc/delete`, `/api/wifi/delete`) accept only POST with an `X-NM: 1` header, so other websites can't trigger them with your saved login
-- "Clear all" services and "Clear" event log now ask for confirmation
-- Tables scroll sideways inside their box on phones instead of widening the page
+- This version replaces the October Telegram version. **If you run that one, please update:** its dashboard could run code hidden in the name of a nearby Wi-Fi network (fixed here, see *Security* below).
+- **Vendor table rebuilt from the IEEE's own public list** (it came via Nmap before): 15,360 prefixes instead of 14,219, and 26 wrong matches removed (e.g. Vivotek cameras shown as vivo phones).
+
+### Added
+- Automated tests for the vendor table, settings limits and webhook check, plus a dashboard test that feeds hostile names into every screen.
+
+### Not in this version
+- These October features are only in the [Telegram version](https://github.com/Amnessie/NetMonitor-PRO/tree/c6f4fbd): security score, device approval, schedules, mute, 24 h internet history, names over mDNS/UPnP, Home Assistant.
+
+---
+
+## 2026-11-25 — Discord, security hardening, stability
+
+### Changed
+- **Alerts now go to a Discord webhook** (Telegram removed). Test / remove buttons in the dashboard; `@everyone`-style pings from device or Wi-Fi names are blocked.
+- **Secrets moved to `secrets.h`** (git-ignored). `secrets.example.h` is the template; the build stops with a clear message if WiFi or the web password is missing.
+- Sketch moved to `NetMonitor_PRO/` (Arduino folder layout); dashboard HTML moved to `webpage.h`.
+- Defaults: auto-sweep every 5 min, "away" after 15 min, port fingerprinting on, Router Link on port 8081. Sweep is never faster than 3 min and "away" is always at least 3 sweeps.
+
+### Removed
+- MQTT / Home Assistant, "send text to OLED", Telegram.
+
+### Security
+- Dashboard: fixed stored XSS via Wi-Fi network names and device hostnames.
+- Dashboard API requires a header only the dashboard sends (blocks CSRF from other websites).
+- Requests for unknown host names are rejected (blocks DNS rebinding).
+- Empty web password now locks the dashboard instead of opening it.
+- Webhook URL must be a real Discord webhook URL.
+- Honeypot alerts rate-limited (one Discord message per 10 min, "+N more").
+- Router Link documented as a locked-down page that only answers the NetMonitor board.
 
 ### Fixed
-- Sorting by name ignored names found by discovery
-- **Daily summary sent up to 4 times** (00, 05, 10, 15 past the hour): Telegram echoes the message back and the summary's reply was too big for the small TLS buffer, so a delivered summary looked failed and was retried. Now a retry only happens when the message provably didn't go out. This also makes the summary counters reset properly each day
-- Event log is loaded back at boot (it was written to flash but never read) and rolls over at 32 KB instead of growing until the flash is full; entries now include the date
-- Internet down/up: no more Telegram attempt while the internet is down; one message on recovery with the outage length. A single lost check no longer counts as an outage
-- A fresh install's first scan is treated as the baseline (one summary message instead of one alert per device)
-- README OLED wiring now matches the sketch (SDA → D6/GPIO12, SCL → D5/GPIO14)
-- Honeypot uses `WiFiServer::accept()` (the deprecated `available()` was the only compiler warning)
+- **Crashes after a few hours**: device list, events and CSV are streamed instead of built as one big string (heap fragmentation); event log file capped; alerts skipped when no large-enough free block.
+- **WiFi**: shows the real failure reason (not visible on 2.4 GHz / wrong password / rejected), retries every 30 s without reboot. Troubleshooting for WiFi 6/7 routers in the README.
+- Discord TLS uses a 4 KB receive buffer, falling back to 16 KB only if needed and RAM allows.
+- Control characters in Wi-Fi names no longer break the dashboard JSON.
+- Names containing `|` or line breaks no longer corrupt `devices.txt`.
+- Internet outages are reported when the connection returns ("down for 12 min"), instead of a "down" alert that could never be sent.
+- No false "internet down" while the board's own WiFi is disconnected.
+- Service checks run one per second instead of all at once (dashboard no longer freezes).
+- Arduino IDE prototype bug with the inline HTML/JS (moved to `webpage.h`).
+
+### Added
+- `[MEM]` Serial line every minute (free heap, largest block, fragmentation); largest block also shown on the dashboard.
+- WiFi password sanity check on Serial (length / spaces / special characters, never the password itself).
 
 ---
 

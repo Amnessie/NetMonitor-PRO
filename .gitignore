@@ -2,6 +2,15 @@
 secrets.h
 config.h
 
+# ── Personal data exported from the dashboard / board ───────
+*.csv
+*.log
+config.txt
+devices.txt
+
+# ── Old local working copies ─────────────────────────────────
+NetMonitor_PRO_v*/
+
 # ── Arduino build output ──────────────────────────────────────
 build/
 *.bin

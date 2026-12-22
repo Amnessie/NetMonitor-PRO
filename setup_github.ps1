@@ -4,7 +4,7 @@
 
 $ErrorActionPreference = "Stop"
 $repoName   = "NetMonitor-PRO"
-$repoDesc   = "Full-featured LAN security monitor and presence detector for ESP8266. Scans your network, names every device, watches who's home, learns what's normal, and alerts you on Telegram."
+$repoDesc   = "Full-featured LAN security monitor and presence detector for ESP8266. Scans your network, names every device, watches who's home, learns what's normal, and alerts you on Discord."
 $visibility = "public"   # or "private"
 
 Write-Host ""
@@ -27,7 +27,7 @@ if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
     Write-Host "Alternatively, create the repo manually on github.com and run:" -ForegroundColor Yellow
     Write-Host "  git init" -ForegroundColor White
     Write-Host "  git add ." -ForegroundColor White
-    Write-Host "  git commit -m `"Initial release: NetMonitor PRO v18`"" -ForegroundColor White
+    Write-Host "  git commit -m `"Initial release: NetMonitor PRO`"" -ForegroundColor White
     Write-Host "  git remote add origin https://github.com/YOUR_USERNAME/$repoName.git" -ForegroundColor White
     Write-Host "  git push -u origin main" -ForegroundColor White
     exit 1
@@ -55,8 +55,8 @@ git add .
 git status
 
 Write-Host ""
-$msg = Read-Host "Commit message [Initial release: NetMonitor PRO v18]"
-if ([string]::IsNullOrWhiteSpace($msg)) { $msg = "Initial release: NetMonitor PRO v18" }
+$msg = Read-Host "Commit message [Initial release: NetMonitor PRO]"
+if ([string]::IsNullOrWhiteSpace($msg)) { $msg = "Initial release: NetMonitor PRO" }
 git commit -m $msg
 
 # ── Create GitHub repo and push ──────────────────────────────
@@ -73,5 +73,5 @@ Write-Host "Your repo: https://github.com/$username/$repoName" -ForegroundColor 
 Write-Host ""
 Write-Host "Recommended next steps:" -ForegroundColor Yellow
 Write-Host "  1. Add a screenshot to the repo (drag a .png into the README on github.com)" -ForegroundColor White
-Write-Host "  2. Add topics on GitHub: esp8266, arduino, network-monitor, home-security, telegram-bot" -ForegroundColor White
+Write-Host "  2. Add topics on GitHub: esp8266, arduino, network-monitor, home-security, discord-webhook" -ForegroundColor White
 Write-Host "  3. Go to Settings → About → Website and paste your repo URL" -ForegroundColor White

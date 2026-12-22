@@ -2,8 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   unit-tests:
@@ -11,7 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: tests/run_tests.sh
+      - run: bash tests/run_tests.sh
+      - run: node tests/test_page.js
 
   compile:
     name: Compile (${{ matrix.name }})
@@ -21,21 +24,17 @@ jobs:
       matrix:
         include:
           - name: default
-            flags: ""
-          - name: no OLED
-            flags: "-DENABLE_OLED=0"
-          - name: no Telegram, no MQTT
-            flags: "-DENABLE_TELEGRAM=0 -DENABLE_MQTT=0"
+            set: ""
+          - name: no Discord
+            set: ENABLE_DISCORD=0
           - name: no ARP
-            flags: "-DUSE_ARP=0"
+            set: USE_ARP=0
           - name: no reverse-DNS
-            flags: "-DRESOLVE_NAMES=0"
+            set: RESOLVE_NAMES=0
           - name: online OUI lookup
-            flags: "-DENABLE_ONLINE_OUI=1"
+            set: ENABLE_ONLINE_OUI=1
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: NetMonitor_PRO_v18   # arduino-cli wants the folder named after the .ino
       - uses: arduino/setup-arduino-cli@v2
       - name: Install ESP8266 core and libraries
         run: |
@@ -43,12 +42,21 @@ jobs:
           arduino-cli config add board_manager.additional_urls https://arduino.esp8266.com/stable/package_esp8266com_index.json
           arduino-cli core update-index
           arduino-cli core install esp8266:esp8266@3.1.2
-          arduino-cli lib install "Adafruit SSD1306@2.5.17" "Adafruit GFX Library@1.12.6" "Adafruit BusIO@1.17.4" "PubSubClient@2.8"
+          arduino-cli lib install "Adafruit SSD1306@2.5.17" "Adafruit GFX Library@1.12.6" "Adafruit BusIO@1.17.4"
+      - name: Make a placeholder secrets.h and set the feature switch
+        env:
+          SWITCH: ${{ matrix.set }}
+        run: |
+          cd NetMonitor_PRO
+          sed -E 's/^(#define (WIFI_SSID|WIFI_PASS|WEB_LOGIN_PASS) +)""/\1"ci-build-only"/' secrets.example.h > secrets.h
+          if [ -n "$SWITCH" ]; then
+            sed -i -E "s/^(#define ${SWITCH%=*}) +[01]/\1 ${SWITCH#*=}/" NetMonitor_PRO.ino
+            grep -q "^#define ${SWITCH%=*} ${SWITCH#*=}" NetMonitor_PRO.ino
+          fi
       - name: Compile
-        # Same board options as the README: NodeMCU 1.0, 160 MHz, 4MB (FS:2MB OTA:~1019KB), lwIP v2 Higher Bandwidth
+        # Same board options as the README: NodeMCU 1.0, 4MB (FS:2MB OTA:~1019KB)
         run: |
           arduino-cli compile \
             --fqbn "esp8266:esp8266:nodemcuv2:xtal=160,eesz=4M2M,ip=hb2f,ssl=all" \
-            --build-property "compiler.cpp.extra_flags=${{ matrix.flags }}" \
             --warnings default \
-            NetMonitor_PRO_v18
+            NetMonitor_PRO
