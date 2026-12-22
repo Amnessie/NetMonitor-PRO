@@ -3,6 +3,8 @@
 > A full-featured LAN security monitor and presence detector running on a single **ESP8266** (~€3).  
 > Scans your network, names every device, watches who's home, learns what's normal, and alerts you on Telegram.
 
+**Defensive only:** made for monitoring your own home network. It doesn't attack, block or intercept other devices.
+
 ![Platform](https://img.shields.io/badge/platform-ESP8266-blue)
 ![Version](https://img.shields.io/badge/version-18-green)
 ![License](https://img.shields.io/badge/license-MIT-orange)
@@ -66,9 +68,9 @@
 - Automatic retry (3×, 5 min apart) if Telegram is unreachable
 
 ### 🛡️ Security Features
-- **Honeypot** — fake open port that logs and alerts on any connection attempt
+- **Intrusion tripwire (honeypot)** — a decoy port that alerts you when something on your network probes it. It never reads or stores what's typed, and it's off by default
 - **ARP spoofing detection** — flags IP/MAC conflicts that signal a MITM attack
-- **Rogue AP detection** — scans for unknown access points sharing your network name
+- **Fake Wi-Fi detector (rogue AP / evil twin)** — warns you if an unknown access point copies your network name. It only scans, and never creates or attacks a network
 - **Web dashboard login** (HTTP Basic Auth) — every endpoint protected
 - **CSRF-safe**: everything that changes something (reboot, forget, settings...) only accepts POST with a custom header, so another website can't trigger it through your saved login
 - **OTA firmware updates always password-locked** — can never be left open
@@ -76,7 +78,7 @@
 
 ### 🖥️ Dashboard & Display
 - Responsive web UI (works on desktop and phone) with dark, light and auto (follow the system) themes
-- Tabs: Dashboard · Devices · WiFi · Rogue AP · Services · Honeypot · Events · System
+- Tabs: Dashboard · Devices · WiFi · Security · Services · Honeypot · Events · System
 - Dashboard: Internet status, online count, who's home, alerts, recent activity feed
 - Devices table: sortable columns, filter, hide-offline toggle, summary line; your sort, filter and theme are remembered
 - Select several devices to watch, unwatch or forget them at once; a ··· menu on each row has probe, rename (inline), Wake-on-LAN, copy IP/MAC and forget
@@ -183,7 +185,7 @@ Log in with your `WEB_USER` / `WEB_PASS`.
 ## ⚙️ First-time setup (in the web UI)
 
 1. **Devices tab** → Scan Network → wait ~30 s for names and capabilities to fill in
-2. **Rogue AP tab** → "Set as home network" to enable evil-twin detection
+2. **Security tab** → "Set current" to enable fake Wi-Fi (evil-twin) detection
 3. **Devices tab** → press **WATCH** on phones you want to track for presence
 4. **System tab** → enter your Telegram bot token and chat ID (or fill in `TG_TOKEN_HARDCODED` in the sketch)
 5. **System tab** → configure the daily summary time and Router Link (DHCP lease path) for real device names
