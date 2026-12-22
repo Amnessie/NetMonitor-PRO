@@ -25,6 +25,7 @@ All notable changes to NetMonitor PRO are documented here.
 - `ENABLE_OLED` flag to build without a display; all feature flags can be overridden with `-D` at build time
 
 ### Changed
+- **Vendor table rebuilt from the IEEE's own public list** (it came via Nmap before): 15,360 prefixes instead of 14,219, and 26 wrong matches removed (e.g. Vivotek cameras shown as vivo phones)
 - **All state-changing endpoints are now POST + `X-NM` header** (was only the newest ones), closing the CSRF gap for reboot, forget-all, settings, Telegram test, etc. Read-only endpoints stay GET
 - "Rogue AP" tab is now "Security"
 - Home Assistant discovery messages are built from flash (saves ~1 KB RAM)
