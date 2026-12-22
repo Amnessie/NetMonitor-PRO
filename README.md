@@ -35,7 +35,7 @@
 - **Fake Wi-Fi detector (rogue AP / evil twin)**: warns you if an unknown access point copies your network name (Trust button for mesh nodes). It only scans, and never creates or attacks a network
 
 ### 🛡️ Security
-- **Intrusion tripwire (honeypot)**: a decoy port that alerts you when something on your network probes it (rate-limited). It never reads or stores what's typed, and it's off by default
+- **Intrusion tripwire (honeypot)**: a decoy port that alerts you when something on your network probes it (rate-limited). It never reads or stores what's typed. Off by default; once started it stays on after a restart
 - **ARP spoofing detection**: flags gateway MAC changes that signal a man-in-the-middle
 - **Internet monitor**: reports outages ("down for 12 min") once the connection is back
 - Hardened web dashboard (see [SECURITY.md](SECURITY.md))

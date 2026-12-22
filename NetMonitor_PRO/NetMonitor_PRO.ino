@@ -1827,11 +1827,20 @@ void logEvent(const String& type, const String& detail) {
 // reply) and only fall back to the full 16 KB buffer if that fails AND there
 // is enough free RAM. Messages are capped at Discord's 2000-char limit.
 #if ENABLE_DISCORD
-static int discordPost(const String& body, int rxBuf) {   // HTTP code, or -1 on TLS/network failure
+// Everything else on the board waits while a message is sent, so check first with short limits:
+// the TLS connection below can take 15 s to give up when Discord or the internet is down.
+static bool discordReachable(const String& host) {
+    IPAddress ip; if (WiFi.hostByName(host.c_str(), ip, 2000) != 1) return false;
+    WiFiClient c; c.setTimeout(2000);
+    bool ok = c.connect(ip, 443); c.stop(1); return ok;
+}
+// HTTP code, -1 = TLS failed (a bigger buffer may help), -2 = unreachable or no answer (don't retry)
+static int discordPost(const String& body, int rxBuf) {
     // discordUrl = https://discord.com/api/webhooks/<id>/<token>
     int hs = discordUrl.indexOf("://"); if (hs < 0) return 400; hs += 3;
     int ps = discordUrl.indexOf('/', hs); if (ps < 0) return 400;
     String host = discordUrl.substring(hs, ps), path = discordUrl.substring(ps);
+    if (!discordReachable(host)) { Serial.println(F("[DC] Discord can't be reached, skipping")); return -2; }
     BearSSL::WiFiClientSecure client; client.setInsecure();
     client.setBufferSizes(rxBuf, 512);
     client.setTimeout(8000);
@@ -1845,10 +1854,10 @@ static int discordPost(const String& body, int rxBuf) {   // HTTP code, or -1 on
                  String(body.length()) + F("\r\nConnection: close\r\n\r\n"));
     client.print(body);
     // Only the status line matters ("HTTP/1.1 204 No Content" = sent)
-    char line[48] = {0}; int n = 0; unsigned long t = millis();
-    while (millis() - t < 8000 && n < (int)sizeof(line) - 1) {
+    char line[48] = {0}; int n = 0; unsigned long t = millis(); bool dropped = false;
+    while (millis() - t < 5000 && n < (int)sizeof(line) - 1) {
         if (client.available()) { char c = client.read(); if (c == '\n') break; line[n++] = c; }
-        else if (!client.connected()) break;
+        else if (!client.connected()) { dropped = true; break; }
         else delay(5);
     }
     client.stop();
@@ -1857,7 +1866,7 @@ static int discordPost(const String& body, int rxBuf) {   // HTTP code, or -1 on
     if (code >= 200 && code < 300) Serial.println(F("[DC] sent"));
     else if (code == 401 || code == 404) Serial.println(F("[DC] webhook URL is wrong or the webhook was deleted"));
     else if (code == 429) Serial.println(F("[DC] rate limited by Discord"));
-    return code > 0 ? code : -1;          // -1: TLS dropped mid-way, caller may retry with a bigger buffer
+    return code > 0 ? code : dropped ? -1 : -2;
 }
 bool sendAlert(const String& msg) {
     if (discordUrl.length() < 30) { Serial.println(F("[DC] webhook not set")); return false; }
@@ -1877,7 +1886,7 @@ bool sendAlert(const String& msg) {
     if (lim < msg.length()) body += F("\\n...(truncated)");
     body += F("\"}");
     int code = discordPost(body, 4096);
-    if (code < 0 && ESP.getMaxFreeBlockSize() > 20000) { Serial.println(F("[DC] retrying with full 16K TLS buffer")); code = discordPost(body, 16384); }
+    if (code == -1 && ESP.getMaxFreeBlockSize() > 20000) { Serial.println(F("[DC] retrying with full 16K TLS buffer")); code = discordPost(body, 16384); }
     return code >= 200 && code < 300;
 }
 #else
@@ -1889,6 +1898,7 @@ void saveConfig() {
     File f = LittleFS.open("/config.txt", "w"); if (!f) return;
     f.println("tz=" + String(tzOffset));
     f.println("hpport=" + String(honeypotPort));
+    f.println("hpon=" + String(honeypotEnabled ? 1 : 0));
 
     f.println(String(F("homessid=")) + homeSSID);
     f.println(String(F("homebssid=")) + homeBSSID);
@@ -1921,6 +1931,7 @@ void loadConfig() {
         String k = line.substring(0, eq), v = line.substring(eq + 1);
         if (k == "tz") tzOffset = v.toInt();
         else if (k == "hpport") honeypotPort = v.toInt();
+        else if (k == "hpon") honeypotEnabled = (v.toInt() == 1);   // started at the end of setup()
 
         else if (k == "homessid") homeSSID = v;
         else if (k == "homebssid") homeBSSID = v;
@@ -2039,22 +2050,40 @@ void upsertDevice(const String& mac, const String& ip) {
 }
 
 // ---------------- honeypot ----------------
-void startHoneypot(int port) { honeypot.stop(); honeypot = WiFiServer(port); honeypot.begin(); honeypotPort = port; honeypotEnabled = true; }
+// Port 80 is the dashboard's own port; two servers can't share one.
+bool hpPortOk(long port) {
+    return port >= 1 && port <= 65535 && port != 80;
+}
+// Is it time to report the waiting hits? The first one goes out at once, later ones are grouped.
+bool hpDue(unsigned int waiting, uint32_t last, uint32_t now, uint32_t every) {
+    return waiting > 0 && (last == 0 || now - last >= every);
+}
+bool startHoneypot(long port) {
+    honeypot.stop(); honeypotEnabled = false;
+    if (!hpPortOk(port)) return false;
+    honeypot = WiFiServer(port); honeypot.begin(); honeypotPort = port;
+    honeypotEnabled = honeypot.status() != 0;   // 0 = not listening (port in use or out of memory)
+    return honeypotEnabled;
+}
 void stopHoneypot() { honeypot.stop(); honeypotEnabled = false; }
+// The ESP8266 does one thing at a time, so answering a probe has to be quick. Writing the log
+// and sending Discord messages are slow: at most one log line a minute and one alert per 10 min.
 void honeypotLoop() {
-    if (!honeypotEnabled) return;
-    WiFiClient c = honeypot.available();
-    if (c) { honeypotHits++; String ipS = c.remoteIP().toString();
-        c.println(F("Authorized access only. Login:")); delay(5); c.stop();
-        logEvent("HONEYPOT", String(F("Probe from ")) + ipS + " :" + String(honeypotPort));
-        static unsigned long lastHpAlert = 0; static unsigned int hpQuiet = 0;
-        if (lastHpAlert == 0 || millis() - lastHpAlert >= 600000UL) {
-            lastHpAlert = millis();
-            String m = String(F("Honeypot probe from ")) + ipS;
-            if (hpQuiet) { m += F(" (+"); m += hpQuiet; m += F(" more since last alert)"); }
-            sendAlert(m);
-            hpQuiet = 0;
-        } else hpQuiet++;
+    static uint32_t logAt = 0, alertAt = 0;           // when we last reported (0 = never)
+    static unsigned int toLog = 0, toAlert = 0;       // hits not reported yet
+    static String who;
+    if (honeypotEnabled) {
+        WiFiClient c = honeypot.accept();
+        if (c) { honeypotHits++; toLog++; toAlert++; who = c.remoteIP().toString();
+            c.println(F("Authorized access only. Login:")); c.stop(1); }   // don't wait for the other side
+    }
+    if (hpDue(toLog, logAt, millis(), 60000UL)) {
+        logEvent("HONEYPOT", String(F("Probe from ")) + who + " :" + String(honeypotPort) + (toLog > 1 ? " (+" + String(toLog - 1) + " more)" : String("")));
+        toLog = 0; logAt = millis() | 1;
+    } else if (hpDue(toAlert, alertAt, millis(), 600000UL)) {
+        alertAt = millis() | 1;
+        bool sent = sendAlert(String(F("Honeypot probe from ")) + who + (toAlert > 1 ? " (+" + String(toAlert - 1) + " more since last alert)" : String("")));
+        if (sent || discordUrl.length() < 30) toAlert = 0;   // not delivered: try again in 10 min
     }
 }
 
@@ -2912,8 +2941,13 @@ void handleSvcList() { String j = "{\"svc\":["; bool first = true;
         j += F("{\"host\":\"") + jsonEscape(services[i].host) + F("\",\"port\":") + String(services[i].port) + F(",\"state\":") + String(services[i].state) + F(",\"ms\":") + String(services[i].ms) + "}"; }
     j += "]}"; server.send(200, "application/json", j); }
 
-void handleHoneypot() { String st = server.arg("state"); int port = server.arg("port").toInt(); if (port <= 0) port = 2323;
-    if (st == "on") { startHoneypot(port); logEvent("SYS", String(F("Honeypot :")) + String(port)); } else { stopHoneypot(); logEvent("SYS", "Honeypot off"); }
+void handleHoneypot() {
+    if (server.arg("state") == "on") {
+        long port = server.arg("port").length() ? server.arg("port").toInt() : 2323;
+        if (!hpPortOk(port)) { server.send(200, "application/json", "{\"ok\":false,\"error\":\"use a port from 1 to 65535, but not 80 (the dashboard uses it)\"}"); return; }
+        if (!startHoneypot(port)) { saveConfig(); server.send(200, "application/json", "{\"ok\":false,\"error\":\"could not open that port, try another one\"}"); return; }
+        logEvent("SYS", String(F("Honeypot :")) + String(port));
+    } else { stopHoneypot(); logEvent("SYS", "Honeypot off"); }
     saveConfig(); server.send(200, "application/json", "{\"ok\":true}"); }
 
 
@@ -3172,6 +3206,7 @@ void setup() {
     server.begin(); MDNS.addService("http", "tcp", 80);
     wolUdp.begin(9);   // init UDP so Wake-on-LAN can broadcast magic packets
     logEvent("SYS", String(F("Boot - online ")) + WiFi.localIP().toString());
+    if (honeypotEnabled && !startHoneypot(honeypotPort)) logEvent("SYS", "Honeypot could not start");
     Serial.println(String(F("Portal: http://")) + String(HOSTNAME) + F(".local (") + WiFi.localIP().toString() + ")");
 }
 

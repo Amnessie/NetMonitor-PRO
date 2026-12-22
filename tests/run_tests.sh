@@ -16,6 +16,6 @@ take() {   # take <first line regex> <last line regex>
 take '^const char OUI_NAMES' '^};'
 take '^const uint32_t OUI_TAB' '^};'
 take '^const int NUM_OUI' ';'
-for f in 'String macVendor' 'String jsonEscape' 'String cleanField' 'void fixTimings' 'bool validWebhook'; do take "^$f[(]" '^}'; done
+for f in 'String macVendor' 'String jsonEscape' 'String cleanField' 'void fixTimings' 'bool validWebhook' 'bool hpPortOk' 'bool hpDue' 'bool startHoneypot' 'void honeypotLoop'; do take "^$f[(]" '^}'; done
 "${CXX:-g++}" -std=c++11 -Wall -Wextra -Werror -I"$OUT" test_logic.cpp -o "$OUT/test_logic"
 "$OUT/test_logic"

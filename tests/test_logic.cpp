@@ -1,6 +1,7 @@
 // PC-side tests for functions taken from NetMonitor_PRO.ino. Run: tests/run_tests.sh
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -14,6 +15,9 @@ class String {
     std::string s;
 public:
     String(const char* c = "") : s(c) {}
+    String(int n) : s(std::to_string(n)) {}
+    String(unsigned int n) : s(std::to_string(n)) {}
+    friend String operator+(const String& a, const String& b) { String o; o.s = a.s + b.s; return o; }
     unsigned int length() const { return s.size(); }
     char operator[](unsigned int i) const { return i < s.size() ? s[i] : 0; }
     char charAt(unsigned int i) const { return (*this)[i]; }
@@ -24,6 +28,29 @@ public:
     const char* c_str() const { return s.c_str(); }
 };
 static int autoScanMin, awayMin;
+
+// A pretend network for the honeypot: a clock, one listening port, and counters.
+static uint32_t now = 1000; static uint32_t millis() { return now; }
+static bool probeWaiting, portBusy, discordUp = true; static unsigned int longestWait;
+static int logLines, alerts; static unsigned long logged, alerted; static std::string lastAlert;
+struct IPAddress { String toString() const { return "192.168.1.20"; } };
+struct WiFiClient {
+    bool there; explicit operator bool() const { return there; }
+    IPAddress remoteIP() const { return {}; }
+    void println(const char*) {}
+    void stop(unsigned int ms = 300) { if (ms > longestWait) longestWait = ms; }
+};
+struct WiFiServer {
+    bool open; explicit WiFiServer(int) : open(false) {}
+    void begin() { open = !portBusy; } void stop() { open = false; }
+    int status() const { return open; }
+    WiFiClient accept() { bool p = open && probeWaiting; probeWaiting = false; return {p}; }
+};
+static WiFiServer honeypot(0); static bool honeypotEnabled; static int honeypotPort = 2323; static unsigned long honeypotHits;
+static String discordUrl = "https://discord.com/api/webhooks/1/x";
+static unsigned long hitsIn(const String& m) { const char* p = std::strstr(m.c_str(), "(+"); return 1 + (p ? std::strtoul(p + 2, nullptr, 10) : 0); }
+static void logEvent(const String&, const String& m) { logLines++; logged += hitsIn(m); }
+static bool sendAlert(const String& m) { alerts++; lastAlert = m.c_str(); if (discordUp) alerted += hitsIn(m); return discordUp; }
 #include "logic_extracted.h"
 
 static int fails = 0, checks = 0;
@@ -72,8 +99,32 @@ static void testWebhook() {
     CHECK(!validWebhook(""));
 }
 
+static void run(uint32_t ms, bool probing) { for (uint32_t end = now + ms; now != end; now += 50) { probeWaiting = probing; honeypotLoop(); } }
+
+static void testHoneypot() {
+    CHECK(!hpDue(0, 0, 5000, 1000)); CHECK(hpDue(1, 0, 5000, 1000));
+    CHECK(!hpDue(1, 4500, 5000, 1000)); CHECK(hpDue(1, 4000, 5000, 1000));
+    CHECK(!hpDue(1, 0xFFFFFF00u, 100, 1000)); CHECK(hpDue(1, 0xFFFFFF00u, 1000, 1000));   // the clock wraps every 49 days
+
+    CHECK(!startHoneypot(80)); CHECK(!startHoneypot(0)); CHECK(!startHoneypot(65536)); CHECK(!honeypotEnabled);
+    portBusy = true; CHECK(!startHoneypot(2323)); CHECK(!honeypotEnabled); portBusy = false;
+    run(1000, true); CHECK(honeypotHits == 0);         // off: nothing is counted
+    CHECK(startHoneypot(2323)); CHECK(honeypotEnabled);
+
+    run(50, true); run(50, false);                     // one probe is reported straight away
+    CHECK(logLines == 1); CHECK(alerts == 1);
+    run(300000, true);                                 // 5 minutes of non-stop probing
+    CHECK(honeypotHits == 6001); CHECK(logLines <= 6); CHECK(alerts == 1); CHECK(longestWait == 1);
+    run(600000, false);                                // quiet again: the rest is reported, nothing is lost
+    CHECK(alerts == 2); CHECK(logged == honeypotHits); CHECK(alerted == honeypotHits);
+    CHECK(lastAlert == "Honeypot probe from 192.168.1.20 (+5999 more since last alert)");
+    discordUp = false; run(600000, false); run(50, true); run(600000, false);
+    CHECK(alerts >= 3 && alerted == honeypotHits - 1);   // Discord down: kept
+    discordUp = true; run(600000, false); CHECK(alerted == honeypotHits);
+}
+
 int main() {
-    testVendorTable(); testText(); testTimings(); testWebhook();
+    testVendorTable(); testText(); testTimings(); testWebhook(); testHoneypot();
     std::printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

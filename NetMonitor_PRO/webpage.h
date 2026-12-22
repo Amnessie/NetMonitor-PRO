@@ -155,7 +155,7 @@ const char index_html[] PROGMEM = R"rawliteral(
   <h2>Honeypot</h2>
   Port:<input id="hpPort" value="2323" style="width:75px">
   <button class="act" onclick="hpSet('on')">Start</button><button class="act" onclick="hpSet('off')">Stop</button><span id="hpState">--</span>
-  <div class="hint">Probes are logged in the Events tab.</div>
+  <div class="hint">Probes are logged in the Events tab, repeats are grouped per minute. Stays on after a restart.</div>
  </section>
 
  <section class="tab" id="events">
@@ -295,7 +295,7 @@ function rogueScan(){log('Hunting evil twins...');getJ('/api/rogue').then(d=>{if
 function svcAdd(){let h=document.getElementById('sHost').value,p=document.getElementById('sPort').value;if(!h)return;getJ('/api/svc/add?host='+encodeURIComponent(h)+'&port='+p).then(d=>{if(d.full){log('Service list is FULL (16 max) - remove one first.');}else{log('Added '+h);}svcList();});}
 function svcClear(){getJ('/api/svc/clear').then(svcList);}
 function svcList(){getJ('/api/svc/list').then(d=>{let tb=document.querySelector('#svcTbl tbody');tb.innerHTML='';d.svc.forEach(s=>tb.innerHTML+='<tr><td>'+esc(s.host)+'</td><td>'+s.port+'</td><td class="'+(s.state==1?'up':'down')+'">'+(s.state==1?'UP':(s.state==0?'DOWN':'...'))+'</td><td>'+(s.ms>=0?s.ms+' ms':'-')+'</td></tr>');});}
-function hpSet(s){let p=document.getElementById('hpPort').value;getJ('/api/honeypot?state='+s+'&port='+p).then(()=>{log('Honeypot '+s);refresh();});}
+function hpSet(s){let p=document.getElementById('hpPort').value;getJ('/api/honeypot?state='+s+'&port='+p).then(d=>{log(d.ok?'Honeypot '+s:'Honeypot not started: '+d.error);refresh();});}
 
 function loadEvents(){getJ('/api/events').then(d=>document.getElementById('evOut').textContent=d.events.length?d.events.join('\n'):'(no events)');}
 function clearLog(){getJ('/api/log/clear').then(()=>{log('Cleared');loadEvents();});}

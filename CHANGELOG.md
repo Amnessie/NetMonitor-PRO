@@ -10,8 +10,14 @@ All notable changes to NetMonitor PRO are documented here.
 - This version replaces the October Telegram version. **If you run that one, please update:** its dashboard could run code hidden in the name of a nearby Wi-Fi network (fixed here, see *Security* below).
 - **Vendor table rebuilt from the IEEE's own public list** (it came via Nmap before): 15,360 prefixes instead of 14,219, and 26 wrong matches removed (e.g. Vivotek cameras shown as vivo phones).
 
+### Fixed
+- **Honeypot could make the board freeze or slow down**: probes are answered without waiting for the other side, and repeats are grouped (one log line a minute, one Discord alert per 10 min).
+- Honeypot alerts that couldn't be delivered are sent again later instead of being lost.
+- The honeypot stays on after a restart. It no longer says "running" when the port couldn't be opened, and port 80 (the dashboard) is refused.
+- Alerts give up within about 4 s when Discord can't be reached, instead of blocking the board for 15 s or more.
+
 ### Added
-- Automated tests for the vendor table, settings limits and webhook check, plus a dashboard test that feeds hostile names into every screen.
+- Automated tests for the vendor table, settings limits, webhook check and honeypot (including a flood of probes), plus a dashboard test that feeds hostile names into every screen.
 
 ### Not in this version
 - These October features are only in the [Telegram version](https://github.com/Amnessie/NetMonitor-PRO/tree/c6f4fbd): security score, device approval, schedules, mute, 24 h internet history, names over mDNS/UPnP, Home Assistant.

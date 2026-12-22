@@ -14,6 +14,7 @@ const reply = {
   '/api/rogue': { home: BAD, impostors: [{ ssid: BAD, bssid: BAD, ch: 1, rssi: -50 }] },
   '/api/svc/list': { svc: [{ host: BAD, port: 80, state: 1, ms: 5 }] },
   '/api/behav': { v: '', learn: 0, aon: 0, slot: 0, probed: now },
+  '/api/honeypot': { ok: false, error: BAD },
   '/api/devprobe': { caps: [BAD], ports: [BAD] },
 };
 const els = {};
@@ -28,7 +29,7 @@ ctx.window = ctx;
 (async () => {
   vm.runInContext(script, ctx);
   await ctx.devList();
-  for (const call of ['feed()', 'envLoad()', 'wifiScan()', 'rogueScan()', 'svcList()', `behav('${MAC}')`, `probe('192.168.1.9')`, `rename('${MAC}')`]) vm.runInContext(call, ctx);
+  for (const call of ['feed()', 'envLoad()', 'wifiScan()', 'rogueScan()', 'svcList()', `hpSet('on')`, `behav('${MAC}')`, `probe('192.168.1.9')`, `rename('${MAC}')`]) vm.runInContext(call, ctx);
   await new Promise(r => setTimeout(r, 50));
   let failed = 0;
   // Every one of these screens must show the hostile text, and only as plain text.
