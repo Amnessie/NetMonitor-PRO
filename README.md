@@ -280,7 +280,7 @@ Flash the new sketch normally. On first boot:
 
 ---
 
-<img width="2173" height="1165" alt="image" src="https://github.com/user-attachments/assets/eaaa72f9-fe91-4986-a8e3-22e6d26d1e74" />
+<img width="2173" height="1165" alt="NetMonitor PRO dashboard" src="docs/dashboard.png" />
 
 ---
 
